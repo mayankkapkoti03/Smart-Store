@@ -1,0 +1,5 @@
+{
+  "name": "Smart Store",
+  "description": "E-commerce REST API with JWT authentication, product management, shopping cart, and order processing.",
+  "requestFramePermissions": []
+}
