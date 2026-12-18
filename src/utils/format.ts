@@ -15,14 +15,26 @@ export function formatQty(qty: number | string | null | undefined): string {
   return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.?0+$/, '');
 }
 
+export const IST_TIMEZONE = 'Asia/Kolkata';
+
+function parseDateValue(value: string | Date): Date {
+  if (value instanceof Date) return value;
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return new Date(`${trimmed}T12:00:00+05:30`);
+  }
+  return new Date(trimmed);
+}
+
 export function formatDate(value: string | Date | null | undefined): string {
   if (!value) return '—';
-  const d = typeof value === 'string' ? new Date(value) : value;
+  const d = parseDateValue(value);
   if (Number.isNaN(d.getTime())) return String(value);
   return d.toLocaleDateString('en-IN', {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
+    timeZone: IST_TIMEZONE,
   });
 }
 
@@ -36,13 +48,25 @@ export function formatDateTime(value: string | Date | null | undefined): string 
     year: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    timeZone: IST_TIMEZONE,
   });
 }
 
-export function todayDateInput(): string {
-  const now = new Date();
+export function todayDateInput(now: Date = new Date()): string {
   const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
   return ist.toISOString().slice(0, 10);
+}
+
+export function addDaysToIsoDate(isoDate: string, deltaDays: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + deltaDays)).toISOString().slice(0, 10);
+}
+
+export function todayWeekdayIst(now: Date = new Date()): string {
+  return now.toLocaleDateString('en-US', {
+    weekday: 'long',
+    timeZone: IST_TIMEZONE,
+  });
 }
 
 export function buildWhatsAppUrl(phone: string, message: string): string {

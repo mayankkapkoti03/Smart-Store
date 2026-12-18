@@ -117,15 +117,66 @@ export function roundMoney(val: number): number {
   return Math.round(val * 100) / 100;
 }
 
-export function todayIsoDate(): string {
-  const now = new Date();
-  const offsetMs = 5.5 * 60 * 60 * 1000; // IST (UTC+5:30)
-  const ist = new Date(now.getTime() + offsetMs);
-  return ist.toISOString().slice(0, 10);
-}
+export const IST_TIMEZONE = 'Asia/Kolkata';
 
 export function toIstDateStr(d: Date): string {
   return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+export function todayIsoDate(now: Date = new Date()): string {
+  return toIstDateStr(now);
+}
+
+export function toIstYearMonth(d: Date): string {
+  return toIstDateStr(d).slice(0, 7);
+}
+
+export function addDaysToIsoDate(isoDate: string, deltaDays: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + deltaDays)).toISOString().slice(0, 10);
+}
+
+export function getIstMonthSequence(
+  anchorIsoDate: string,
+  monthsBack: number
+): Array<{ month: string; startIso: string; label: string }> {
+  const [y, m] = anchorIsoDate.slice(0, 7).split('-').map(Number);
+  const result: Array<{ month: string; startIso: string; label: string }> = [];
+  for (let offset = monthsBack - 1; offset >= 0; offset--) {
+    const totalMonths = y * 12 + (m - 1) - offset;
+    const targetYear = Math.floor(totalMonths / 12);
+    const targetMonth = (totalMonths % 12) + 1;
+    const ym = `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
+    const label = new Date(Date.UTC(targetYear, targetMonth - 1, 1, 12, 0, 0)).toLocaleDateString(
+      'en-IN',
+      { month: 'short', year: '2-digit', timeZone: IST_TIMEZONE }
+    );
+    result.push({ month: ym, startIso: `${ym}-01`, label });
+  }
+  return result;
+}
+
+export function formatIstDayLabel(isoDate: string): string {
+  return new Date(`${isoDate}T12:00:00+05:30`).toLocaleDateString('en-IN', {
+    weekday: 'short',
+    day: 'numeric',
+    timeZone: IST_TIMEZONE,
+  });
+}
+
+export function getProductExpiryFlags(
+  expiryDate: string | null | undefined,
+  todayIst: string = todayIsoDate(),
+  windowDays = 30
+): { isExpired: boolean; isExpiringSoon: boolean } {
+  if (!expiryDate) {
+    return { isExpired: false, isExpiringSoon: false };
+  }
+  const soonStr = addDaysToIsoDate(todayIst, windowDays);
+  return {
+    isExpired: expiryDate < todayIst,
+    isExpiringSoon: expiryDate <= soonStr,
+  };
 }
 
 export function istDateBounds(dateStr: string): { start: Date; end: Date } {
@@ -175,6 +226,31 @@ export function validateIsoDate(raw: unknown, fieldLabel = 'Date'): string | nul
     throw new HttpError(400, `${fieldLabel} is not a valid calendar date`);
   }
   return str;
+}
+
+export function validateDateRange(
+  fromRaw: unknown,
+  toRaw: unknown,
+  defaultDaysBack = 29,
+  now: Date = new Date()
+): { from: string; to: string } {
+  const today = todayIsoDate(now);
+  const defaultFrom = addDaysToIsoDate(today, -defaultDaysBack);
+  const from = validateIsoDate(fromRaw, 'From date') ?? defaultFrom;
+  const to = validateIsoDate(toRaw, 'To date') ?? today;
+
+  if (from > to) {
+    throw new HttpError(400, 'From date cannot be later than To date', 'INVALID_DATE_RANGE');
+  }
+
+  const fromMs = Date.parse(`${from}T00:00:00Z`);
+  const toMs = Date.parse(`${to}T00:00:00Z`);
+  const diffDays = Math.round((toMs - fromMs) / 86_400_000);
+  if (diffDays > 3660) {
+    throw new HttpError(400, 'Date range cannot exceed 10 years', 'INVALID_DATE_RANGE');
+  }
+
+  return { from, to };
 }
 
 export function normalizeBarcode(raw: unknown): string {
@@ -243,6 +319,76 @@ export function handleRouteError(
     return;
   }
   res.status(500).json({ error: 'Unable to complete the request. Please try again.' });
+}
+
+export function parseStrictNumber(
+  raw: unknown,
+  fieldLabel: string,
+  opts: {
+    required?: boolean;
+    defaultValue?: number;
+    min?: number;
+    max?: number;
+    gtZero?: boolean;
+  } = {}
+): number {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+    if (opts.required || opts.defaultValue === undefined) {
+      throw new HttpError(400, `${fieldLabel} is required`);
+    }
+    return opts.defaultValue;
+  }
+
+  if (typeof raw === 'boolean' || typeof raw === 'object') {
+    throw new HttpError(400, `${fieldLabel} must be a valid finite number`);
+  }
+
+  if (typeof raw === 'string' && !/^[-+]?(\d+(\.\d+)?|\.\d+)$/.test(raw.trim())) {
+    throw new HttpError(400, `${fieldLabel} must be a valid finite number`);
+  }
+
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num)) {
+    throw new HttpError(400, `${fieldLabel} must be a valid finite number`);
+  }
+  if (opts.min !== undefined && num < opts.min) {
+    throw new HttpError(400, `${fieldLabel} cannot be less than ${opts.min}`);
+  }
+  if (opts.gtZero && num <= 0) {
+    throw new HttpError(400, `${fieldLabel} must be greater than zero`);
+  }
+  if (opts.max !== undefined && num > opts.max) {
+    throw new HttpError(400, `${fieldLabel} exceeds maximum allowed value`);
+  }
+  return num;
+}
+
+export function getPgErrorInfo(error: unknown): {
+  code?: string;
+  constraint?: string;
+  detail?: string;
+  message?: string;
+} {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth += 1) {
+    const obj = current as {
+      code?: unknown;
+      constraint?: unknown;
+      detail?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (typeof obj.code === 'string' && obj.code.length > 0) {
+      return {
+        code: obj.code,
+        constraint: typeof obj.constraint === 'string' ? obj.constraint : undefined,
+        detail: typeof obj.detail === 'string' ? obj.detail : undefined,
+        message: typeof obj.message === 'string' ? obj.message : undefined,
+      };
+    }
+    current = obj.cause;
+  }
+  return {};
 }
 
 export class HttpError extends Error {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Search,
   Plus,
@@ -13,6 +13,17 @@ import { authFetch } from '../lib/firebase.ts';
 import type { Customer, Product, Sale, ShopSettings, ShopUser } from '../types/shop.ts';
 import { formatDateTime, formatINR, formatQty, todayDateInput } from '../utils/format.ts';
 import { BarcodeScannerModal } from '../components/BarcodeScannerModal.tsx';
+
+function generateCheckoutUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
 
 interface CartLine {
   product: Product;
@@ -54,6 +65,8 @@ export function SalesPosPage({
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const checkoutIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
   const [error, setError] = useState('');
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
   const [cancelTarget, setCancelTarget] = useState<Sale | null>(null);
@@ -179,6 +192,8 @@ export function SalesPosPage({
     paymentMethod === 'credit' || (paymentMethod === 'split' && creditVal > 0);
 
   async function handleCheckout() {
+    if (submittingRef.current) return;
+
     if (cart.length === 0) {
       setError('Add products to the billing cart first.');
       return;
@@ -232,31 +247,55 @@ export function SalesPosPage({
       ];
     }
 
+    const basePayload = {
+      items: cart.map((l) => {
+        const overridden = Math.abs(l.unitPrice - l.product.sellingPrice) > 0.001;
+        return {
+          productId: l.product.id,
+          quantity: l.quantity,
+          ...(canOverridePrice && overridden
+            ? { unitPrice: l.unitPrice, overrideReason: l.overrideReason.trim() }
+            : {}),
+        };
+      }),
+      discountAmount: discountVal,
+      paymentMethod,
+      payments: paymentsPayload,
+      customerId: selectedCustomerId ? Number(selectedCustomerId) : null,
+      notes: notes.trim(),
+    };
+
+    const fingerprint = JSON.stringify(basePayload);
+    if (!checkoutIdempotencyRef.current || checkoutIdempotencyRef.current.fingerprint !== fingerprint) {
+      checkoutIdempotencyRef.current = {
+        fingerprint,
+        key: generateCheckoutUuid(),
+      };
+    }
+    const idempotencyKey = checkoutIdempotencyRef.current.key;
+
+    submittingRef.current = true;
     setSubmitting(true);
     setError('');
     try {
       const res = await authFetch('/api/sales', {
         method: 'POST',
         body: JSON.stringify({
-          items: cart.map((l) => {
-            const overridden = Math.abs(l.unitPrice - l.product.sellingPrice) > 0.001;
-            return {
-              productId: l.product.id,
-              quantity: l.quantity,
-              ...(canOverridePrice && overridden
-                ? { unitPrice: l.unitPrice, overrideReason: l.overrideReason.trim() }
-                : {}),
-            };
-          }),
-          discountAmount: discountVal,
-          paymentMethod,
-          payments: paymentsPayload,
-          customerId: selectedCustomerId ? Number(selectedCustomerId) : null,
-          notes,
+          ...basePayload,
+          idempotencyKey,
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to complete sale');
+      if (!res.ok) {
+        // Preserve idempotency key on transient/timeout/server errors (408, 429, 5xx) so retry sends the same UUID;
+        // clear on permanent client errors (e.g. 400, 409) so corrected checkouts obtain a fresh key.
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          checkoutIdempotencyRef.current = null;
+        }
+        throw new Error(json.error || 'Failed to complete sale');
+      }
+
+      checkoutIdempotencyRef.current = null;
 
       const mappedItems = Array.isArray(json.items)
         ? json.items.map(
@@ -309,6 +348,7 @@ export function SalesPosPage({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Checkout failed');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }

@@ -45,6 +45,8 @@ export function ProductsPage({ userRole }: { userRole: string }) {
     movements: StockMovement[];
   } | null>(null);
   const [adjustTarget, setAdjustTarget] = useState<Product | null>(null);
+  const [deactivateTarget, setDeactivateTarget] = useState<Product | null>(null);
+  const [deactivating, setDeactivating] = useState(false);
 
   // Product Form fields
   const [name, setName] = useState('');
@@ -138,22 +140,68 @@ export function ProductsPage({ userRole }: { userRole: string }) {
     setShowForm(true);
   }
 
+  function parseFormNumber(
+    raw: string,
+    label: string,
+    opts: { required?: boolean; defaultValue?: number; min?: number; gtZero?: boolean } = {}
+  ): number {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (opts.required || opts.defaultValue === undefined) {
+        throw new Error(`${label} is required.`);
+      }
+      return opts.defaultValue;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      throw new Error(`${label} must be a valid number.`);
+    }
+    if (opts.min !== undefined && parsed < opts.min) {
+      throw new Error(`${label} cannot be less than ${opts.min}.`);
+    }
+    if (opts.gtZero && parsed <= 0) {
+      throw new Error(`${label} must be greater than zero.`);
+    }
+    return parsed;
+  }
+
   async function handleSaveProduct(e: FormEvent) {
     e.preventDefault();
     setSaving(true);
     setError('');
     try {
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        throw new Error('Product name is required.');
+      }
+
       const payload = {
-        name,
-        category,
-        skuBarcode,
-        imageUrl,
-        purchasePrice: Number(purchasePrice || 0),
-        sellingPrice: Number(sellingPrice || 0),
-        stockQuantity: Number(stockQuantity || 0),
+        name: trimmedName,
+        category: category.trim(),
+        skuBarcode: skuBarcode.trim(),
+        imageUrl: imageUrl.trim(),
+        purchasePrice: parseFormNumber(purchasePrice, 'Purchase price', {
+          required: true,
+          min: 0,
+        }),
+        sellingPrice: parseFormNumber(sellingPrice, 'Selling price', {
+          required: true,
+          min: 0,
+          gtZero: true,
+        }),
+        stockQuantity: parseFormNumber(stockQuantity, 'Opening stock quantity', {
+          defaultValue: 0,
+          min: 0,
+        }),
         unit,
-        minStockThreshold: Number(minStockThreshold || 5),
-        recommendedReorderQty: Number(recommendedReorderQty || 20),
+        minStockThreshold: parseFormNumber(minStockThreshold, 'Minimum stock threshold', {
+          defaultValue: 5,
+          min: 0,
+        }),
+        recommendedReorderQty: parseFormNumber(recommendedReorderQty, 'Recommended reorder qty', {
+          defaultValue: 20,
+          gtZero: true,
+        }),
         supplierId: supplierId ? Number(supplierId) : null,
         expiryDate: expiryDate || null,
       };
@@ -172,14 +220,18 @@ export function ProductsPage({ userRole }: { userRole: string }) {
   }
 
   async function handleDeactivate(p: Product) {
+    setDeactivating(true);
     setError('');
     try {
       const res = await authFetch(`/api/products/${p.id}`, { method: 'DELETE' });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(json.error || 'Failed to deactivate product');
+      setDeactivateTarget(null);
       await loadProducts();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to deactivate product');
+    } finally {
+      setDeactivating(false);
     }
   }
 
@@ -200,11 +252,15 @@ export function ProductsPage({ userRole }: { userRole: string }) {
     setSaving(true);
     setError('');
     try {
+      const parsedQty = parseFormNumber(adjQty, 'Adjustment quantity', {
+        required: true,
+        gtZero: true,
+      });
       const res = await authFetch(`/api/products/${adjustTarget.id}/adjust-stock`, {
         method: 'POST',
         body: JSON.stringify({
           type: adjType,
-          quantity: Number(adjQty),
+          quantity: parsedQty,
           notes: adjNotes,
         }),
       });
@@ -437,7 +493,7 @@ export function ProductsPage({ userRole }: { userRole: string }) {
                         {userRole === 'admin' && (
                           <button
                             type="button"
-                            onClick={() => void handleDeactivate(p)}
+                            onClick={() => setDeactivateTarget(p)}
                             title="Deactivate Product"
                             className="p-1.5 text-slate-400 hover:text-rose-700 cursor-pointer"
                           >
@@ -561,7 +617,7 @@ export function ProductsPage({ userRole }: { userRole: string }) {
                     required
                     type="number"
                     step="0.01"
-                    min="0"
+                    min="0.01"
                     value={sellingPrice}
                     onChange={(e) => setSellingPrice(e.target.value)}
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-num"
@@ -848,6 +904,44 @@ export function ProductsPage({ userRole }: { userRole: string }) {
                 </table>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Deactivate Product Confirmation Modal */}
+      {deactivateTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 shadow-lg space-y-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-slate-900">Deactivate Product</h2>
+              <p className="text-sm font-medium text-slate-800">{deactivateTarget.name}</p>
+              <p className="text-xs text-slate-500 font-mono-num">
+                {deactivateTarget.skuBarcode ? `Barcode: ${deactivateTarget.skuBarcode} · ` : ''}
+                Current Stock: {formatQty(deactivateTarget.stockQuantity)} {deactivateTarget.unit}
+              </p>
+            </div>
+            <div className="rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800">
+              Deactivating hides this product from POS billing and active product lists while
+              preserving historical invoices and stock movement logs.
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deactivating}
+                onClick={() => setDeactivateTarget(null)}
+                className="px-4 py-2 text-sm border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deactivating}
+                onClick={() => void handleDeactivate(deactivateTarget)}
+                className="px-4 py-2 text-sm font-medium bg-rose-700 hover:bg-rose-600 disabled:opacity-60 text-white rounded-lg cursor-pointer"
+              >
+                {deactivating ? 'Deactivating...' : 'Deactivate Product'}
+              </button>
+            </div>
           </div>
         </div>
       )}

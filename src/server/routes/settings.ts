@@ -1,6 +1,7 @@
 import { Router } from 'express';
-import { count, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
+import { LAST_ACTIVE_ADMIN_LOCK_KEY } from '../../db/advisoryLocks.ts';
 import {
   auditLogs,
   backupLogs,
@@ -27,6 +28,7 @@ import {
   ADMIN_PERMISSIONS,
   DEFAULT_STAFF_PERMISSIONS,
   HttpError,
+  addDaysToIsoDate,
   getOrCreateShopSettings,
   handleRouteError,
   logAudit,
@@ -38,9 +40,11 @@ import {
   buildBackupPayload,
   createDatabaseBackup,
   deleteBackupById,
+  getScheduledBackupAlert,
   listBackupsWithCloudStatus,
   readBackupBytesByFileName,
   restoreDatabaseFromBackupById,
+  sanitizeBackupErrorMessage,
   verifyBackupFileById,
 } from '../services/backupService.ts';
 
@@ -76,19 +80,39 @@ router.get('/me', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-router.get('/health/db', requireAuth, async (_req: AuthRequest, res) => {
+router.get('/health/db', requireAuth, async (req: AuthRequest, res) => {
   try {
     const started = Date.now();
     await db.execute(sql`SELECT 1`);
     const latencyMs = Date.now() - started;
 
-    const [[uCount], [pCount], [cCount], [sCount], latestBackup] = await Promise.all([
-      db.select({ total: count() }).from(users),
-      db.select({ total: count() }).from(products),
-      db.select({ total: count() }).from(customers),
-      db.select({ total: count() }).from(sales),
-      db.select().from(backupLogs).orderBy(desc(backupLogs.createdAt)).limit(1),
-    ]);
+    if (req.dbUser!.role !== 'admin') {
+      res.json({ status: 'healthy' });
+      return;
+    }
+
+    const [[uCount], [pCount], [cCount], [sCount], latestBackup, scheduledBackupAlert] =
+      await Promise.all([
+        db.select({ total: count() }).from(users),
+        db.select({ total: count() }).from(products),
+        db.select({ total: count() }).from(customers),
+        db.select({ total: count() }).from(sales),
+        db
+          .select()
+          .from(backupLogs)
+          .orderBy(desc(backupLogs.createdAt), desc(backupLogs.id))
+          .limit(1),
+        getScheduledBackupAlert(),
+      ]);
+
+    const latestRow = latestBackup[0]
+      ? {
+          ...latestBackup[0],
+          errorMessage: latestBackup[0].errorMessage
+            ? sanitizeBackupErrorMessage(latestBackup[0].errorMessage)
+            : '',
+        }
+      : null;
 
     res.json({
       status: 'healthy',
@@ -99,7 +123,8 @@ router.get('/health/db', requireAuth, async (_req: AuthRequest, res) => {
         customers: cCount.total,
         sales: sCount.total,
       },
-      latestBackup: latestBackup[0] ?? null,
+      latestBackup: latestRow,
+      scheduledBackupAlert,
     });
   } catch (error) {
     handleRouteError(res, 'Database health check failed', error);
@@ -128,6 +153,7 @@ router.get('/settings', requireAuth, requireAdmin, async (_req: AuthRequest, res
       cloudStatus: backupSummary.cloudStatus,
       lastSuccessfulBackup: backupSummary.lastSuccessfulBackup,
       latestBackup: backupSummary.latestBackup,
+      scheduledBackupAlert: backupSummary.scheduledBackupAlert,
     });
   } catch (error) {
     handleRouteError(res, 'Failed to load settings', error);
@@ -248,67 +274,130 @@ router.post('/users', requireAuth, requireAdmin, async (req: AuthRequest, res) =
   }
 });
 
+export { LAST_ACTIVE_ADMIN_LOCK_KEY };
+
+export async function updateUserAccessRecord(params: {
+  actorId: number;
+  actorEmail: string;
+  targetUserId: number;
+  role?: 'admin' | 'staff';
+  isActive?: boolean;
+  permissions?: unknown;
+  dbExecutor?: Pick<typeof db, 'transaction'>;
+  hooks?: { afterLockAcquired?: () => Promise<void> | void };
+}) {
+  const { actorId, actorEmail, targetUserId: id } = params;
+  const executor = params.dbExecutor ?? db;
+
+  return executor.transaction(async (tx) => {
+    // Serialize concurrent admin role/status changes across admins using dedicated lock key
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(${sql.raw(String(LAST_ACTIVE_ADMIN_LOCK_KEY))})`
+    );
+    if (params.hooks?.afterLockAcquired) {
+      await params.hooks.afterLockAcquired();
+    }
+
+    const activeAdmins = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.role, 'admin'), eq(users.isActive, true)))
+      .orderBy(asc(users.id))
+      .for('update');
+
+    const existing = await tx
+      .select()
+      .from(users)
+      .where(eq(users.id, id))
+      .for('update')
+      .limit(1);
+    if (existing.length === 0) throw new HttpError(404, 'User not found');
+
+    if (id === actorId && params.isActive === false) {
+      throw new HttpError(400, 'You cannot deactivate your own active admin account');
+    }
+    if (id === actorId && params.role === 'staff') {
+      throw new HttpError(400, 'You cannot demote your own active admin account');
+    }
+
+    const nextRole =
+      params.role === 'admin' || params.role === 'staff' ? params.role : existing[0].role;
+    const nextIsActive =
+      typeof params.isActive === 'boolean' ? params.isActive : existing[0].isActive;
+
+    const isCurrentlyActiveAdmin = existing[0].role === 'admin' && existing[0].isActive;
+    const willRemainActiveAdmin = nextRole === 'admin' && nextIsActive;
+    if (isCurrentlyActiveAdmin && !willRemainActiveAdmin) {
+      const remainingAdmins = activeAdmins.filter((adminRow) => adminRow.id !== id);
+      if (remainingAdmins.length < 1) {
+        throw new HttpError(
+          409,
+          'Cannot demote or deactivate the last active Shop Admin. At least one active Admin account must remain.',
+          'LAST_ADMIN_PROTECTED'
+        );
+      }
+    }
+
+    const currentPerms = parseUserPermissions(existing[0].role, existing[0].permissions);
+    const nextPerms =
+      nextRole === 'admin'
+        ? ADMIN_PERMISSIONS
+        : params.permissions !== undefined
+          ? sanitizePermissionsInput(params.permissions, currentPerms)
+          : currentPerms;
+
+    const [row] = await tx
+      .update(users)
+      .set({
+        role: nextRole,
+        permissions: JSON.stringify(nextPerms),
+        isActive: nextIsActive,
+      })
+      .where(eq(users.id, id))
+      .returning();
+
+    await logAudit(tx, {
+      userId: actorId,
+      userEmail: actorEmail,
+      action: 'UPDATE_USER_ACCESS',
+      entityType: 'user',
+      entityId: id,
+      oldValues: {
+        role: existing[0].role,
+        isActive: existing[0].isActive,
+        permissions: currentPerms,
+      },
+      newValues: {
+        role: row.role,
+        isActive: row.isActive,
+        permissions: nextPerms,
+      },
+    });
+
+    return row;
+  });
+}
+
 router.patch('/users/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) throw new HttpError(400, 'Invalid user ID');
 
     const b = req.body ?? {};
+    if (b.role !== undefined && b.role !== 'admin' && b.role !== 'staff') {
+      throw new HttpError(400, 'Role must be either admin or staff');
+    }
+    if (b.isActive !== undefined && typeof b.isActive !== 'boolean') {
+      throw new HttpError(400, 'isActive must be a boolean');
+    }
 
-    const updated = await db.transaction(async (tx) => {
-      const existing = await tx
-        .select()
-        .from(users)
-        .where(eq(users.id, id))
-        .for('update')
-        .limit(1);
-      if (existing.length === 0) throw new HttpError(404, 'User not found');
-
-      if (id === req.dbUser!.id && b.isActive === false) {
-        throw new HttpError(400, 'You cannot deactivate your own active admin account');
-      }
-      if (id === req.dbUser!.id && b.role === 'staff') {
-        throw new HttpError(400, 'You cannot demote your own active admin account');
-      }
-
-      const nextRole = b.role === 'admin' || b.role === 'staff' ? b.role : existing[0].role;
-      const currentPerms = parseUserPermissions(existing[0].role, existing[0].permissions);
-      const nextPerms =
-        nextRole === 'admin'
-          ? ADMIN_PERMISSIONS
-          : b.permissions !== undefined
-            ? sanitizePermissionsInput(b.permissions, currentPerms)
-            : currentPerms;
-
-      const [row] = await tx
-        .update(users)
-        .set({
-          role: nextRole,
-          permissions: JSON.stringify(nextPerms),
-          isActive: typeof b.isActive === 'boolean' ? b.isActive : existing[0].isActive,
-        })
-        .where(eq(users.id, id))
-        .returning();
-
-      await logAudit(tx, {
-        userId: req.dbUser!.id,
-        userEmail: req.dbUser!.email,
-        action: 'UPDATE_USER_ACCESS',
-        entityType: 'user',
-        entityId: id,
-        oldValues: {
-          role: existing[0].role,
-          isActive: existing[0].isActive,
-          permissions: currentPerms,
-        },
-        newValues: {
-          role: row.role,
-          isActive: row.isActive,
-          permissions: nextPerms,
-        },
-      });
-
-      return row;
+    const updated = await updateUserAccessRecord({
+      actorId: req.dbUser!.id,
+      actorEmail: req.dbUser!.email,
+      targetUserId: id,
+      role: b.role,
+      isActive: b.isActive,
+      permissions: b.permissions,
     });
 
     res.json({
@@ -331,6 +420,7 @@ router.get('/backups', requireAuth, requireAdmin, async (_req: AuthRequest, res)
       cloudStatus: summary.cloudStatus,
       lastSuccessfulBackup: summary.lastSuccessfulBackup,
       latestBackup: summary.latestBackup,
+      scheduledBackupAlert: summary.scheduledBackupAlert,
       backups: summary.backups,
     });
   } catch (error) {
@@ -366,6 +456,13 @@ router.get('/backups/:id/download', requireAuth, requireAdmin, async (req: AuthR
     const rows = await db.select().from(backupLogs).where(eq(backupLogs.id, id)).limit(1);
     if (rows.length === 0 || !rows[0].fileName) {
       throw new HttpError(404, 'Backup file not found');
+    }
+    if (
+      rows[0].status === 'deleting' ||
+      rows[0].status === 'delete_partial' ||
+      rows[0].status === 'deleted'
+    ) {
+      throw new HttpError(400, 'Backup entry is deleting or deleted and cannot be downloaded.');
     }
 
     const preferCloud = req.query['source'] === 'cloud';
@@ -508,9 +605,7 @@ router.post('/seed-sample-data', requireAuth, requireAdmin, async (req: AuthRequ
     }
 
     const today = todayIsoDate();
-    const soon = new Date();
-    soon.setDate(soon.getDate() + 14);
-    const soonDateStr = soon.toISOString().slice(0, 10);
+    const soonDateStr = addDaysToIsoDate(today, 14);
 
     await db.transaction(async (tx) => {
       const [sup1, sup2, sup3] = await tx

@@ -2,7 +2,15 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Download, Printer, Wallet } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import type { DailyCashClosing } from '../types/shop.ts';
-import { downloadCsv, formatDate, formatDateTime, formatINR, formatQty, todayDateInput } from '../utils/format.ts';
+import {
+  addDaysToIsoDate,
+  downloadCsv,
+  formatDate,
+  formatDateTime,
+  formatINR,
+  formatQty,
+  todayDateInput,
+} from '../utils/format.ts';
 
 type ReportTab =
   | 'financial'
@@ -30,6 +38,7 @@ interface ReportPayload {
     totalCashReceived: number;
     totalUpiReceived: number;
     totalActualPaymentsReceived: number;
+    costOfGoodsSold: number;
     estimatedGrossProfit: number;
     totalExpenses: number;
     netProfitEstimate: number;
@@ -142,7 +151,7 @@ interface ReportPayload {
   }>;
 }
 
-interface CashClosingResponse {
+export interface CashClosingResponse {
   closingDate: string;
   summary: {
     cashSales: number;
@@ -158,13 +167,393 @@ interface CashClosingResponse {
   history: DailyCashClosing[];
 }
 
+export function FinancialSummaryPanel({ data }: { data: ReportPayload }) {
+  return (
+    <>
+      {/* Cashflow Separation Banner */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="bg-white border border-emerald-200 rounded-xl p-5">
+          <div className="text-xs font-medium text-emerald-800">
+            Net Cash & UPI Collected (Less Refunds)
+          </div>
+          <div className="text-2xl font-bold font-mono-num text-emerald-700 mt-2">
+            {formatINR(data.financial.totalActualPaymentsReceived)}
+          </div>
+          <div className="text-xs text-slate-500 mt-2 space-y-1 font-mono-num">
+            <div>Net Cash Collected: {formatINR(data.financial.totalCashReceived)}</div>
+            <div>Net UPI Collected: {formatINR(data.financial.totalUpiReceived)}</div>
+            <div>
+              (Includes Udhaar Collected: {formatINR(data.financial.totalCustomerPaymentsReceived)})
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white border border-amber-200 rounded-xl p-5">
+          <div className="text-xs font-medium text-amber-800">
+            Credit Given (Not Counted as Cash)
+          </div>
+          <div className="text-2xl font-bold font-mono-num text-amber-700 mt-2">
+            {formatINR(data.financial.creditSales)}
+          </div>
+          <div className="text-xs text-slate-500 mt-2 space-y-1 font-mono-num">
+            <div>
+              Total Shop Udhaar Pending: {formatINR(data.financial.outstandingCustomerUdhaar)}
+            </div>
+            <div>Total Gross Billed Sales: {formatINR(data.financial.totalGrossSales)}</div>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="text-xs font-medium text-slate-500">
+            Operational Profit Estimate (Non-Definitive)
+          </div>
+          <div
+            className={`text-2xl font-bold font-mono-num mt-2 ${
+              data.financial.netProfitEstimate >= 0 ? 'text-blue-900' : 'text-rose-700'
+            }`}
+          >
+            {formatINR(data.financial.netProfitEstimate)}
+          </div>
+          <div className="text-xs text-slate-500 mt-2 space-y-1 font-mono-num">
+            <div>Est. Gross Profit (Unadjusted COGS): {formatINR(data.financial.estimatedGrossProfit)}</div>
+            <div>Total Expenses: -{formatINR(data.financial.totalExpenses)}</div>
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <h2 className="text-base font-semibold text-slate-900">
+          Financial Statement ({data.range.from} to {data.range.to})
+        </h2>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
+          <div className="divide-y divide-slate-100">
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Cash Sales (by Sale Date)</span>
+              <span className="font-mono-num font-medium">{formatINR(data.financial.cashSales)}</span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">UPI Sales (by Sale Date)</span>
+              <span className="font-mono-num font-medium">{formatINR(data.financial.upiSales)}</span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Credit (Udhaar) Sales Given (by Sale Date)</span>
+              <span className="font-mono-num font-medium text-amber-700">
+                {formatINR(data.financial.creditSales)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between font-semibold">
+              <span>Total Gross Billed Sales</span>
+              <span className="font-mono-num">{formatINR(data.financial.totalGrossSales)}</span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Cash Refunds Processed (by Refund Date)</span>
+              <span className="font-mono-num text-rose-700">
+                -{formatINR(data.financial.cashRefunds)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">UPI Refunds Processed (by Refund Date)</span>
+              <span className="font-mono-num text-rose-700">
+                -{formatINR(data.financial.upiRefunds)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between font-semibold text-slate-900">
+              <span>Net Sales (Gross Sales − Refunds Processed)</span>
+              <span className={`font-mono-num ${data.financial.netSales < 0 ? 'text-rose-700' : ''}`}>
+                {formatINR(data.financial.netSales)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Udhaar Payments Received (Cash)</span>
+              <span className="font-mono-num text-emerald-700">
+                {formatINR(data.financial.udhaarPaymentsCash)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Udhaar Payments Received (UPI)</span>
+              <span className="font-mono-num text-emerald-700">
+                {formatINR(data.financial.udhaarPaymentsUpi)}
+              </span>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Cost of Goods Sold (Sold Items, Unadjusted)</span>
+              <span className="font-mono-num">{formatINR(data.financial.costOfGoodsSold)}</span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Estimated Gross Profit (Non-Definitive)</span>
+              <span className="font-mono-num font-medium">
+                {formatINR(data.financial.estimatedGrossProfit)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Inventory Purchases (Period)</span>
+              <span className="font-mono-num">{formatINR(data.financial.inventoryPurchasesTotal)}</span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Supplier Payments Made (Period)</span>
+              <span className="font-mono-num">{formatINR(data.financial.supplierPaymentsMade)}</span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Total Shop Expenses</span>
+              <span className="font-mono-num text-rose-700">
+                {formatINR(data.financial.totalExpenses)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Outstanding Supplier Payables (All Time)</span>
+              <span className="font-mono-num text-rose-700">
+                {formatINR(data.financial.outstandingSupplierPayments)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">Outstanding Customer Udhaar (All Time)</span>
+              <span className="font-mono-num text-amber-700">
+                {formatINR(data.financial.outstandingCustomerUdhaar)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between font-bold text-slate-900">
+              <span>Estimated Net Profit (Operational Estimate)</span>
+              <span className="font-mono-num">{formatINR(data.financial.netProfitEstimate)}</span>
+            </div>
+          </div>
+        </div>
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 space-y-1">
+          <p>
+            <span className="font-semibold text-slate-700">Event-date attribution:</span> Sales are counted on their sale date and refunds on the date the refund was processed. If refunds processed in this period exceed period sales (e.g. returns for prior-month bills), Net Sales can be negative.
+          </p>
+          <p>
+            <span className="font-semibold text-slate-700">Estimated Gross Profit caveat:</span> Period refunds are deducted from revenue while Cost of Goods Sold (COGS) reflects sold items without COGS reversal for restocked or damaged returns, because return write-off/disposition quantities are not tracked separately for COGS adjustment.
+          </p>
+        </div>
+      </div>
+    </>
+  );
+}
+
+export function DailyCashClosingPanel({
+  closingDate,
+  onChangeClosingDate,
+  closingData,
+  countedCash,
+  onChangeCountedCash,
+  closingNotes,
+  onChangeClosingNotes,
+  savingClosing,
+  closingMsg,
+  onSaveClosing,
+}: {
+  closingDate: string;
+  onChangeClosingDate: (val: string) => void;
+  closingData: CashClosingResponse;
+  countedCash: string;
+  onChangeCountedCash: (val: string) => void;
+  closingNotes: string;
+  onChangeClosingNotes: (val: string) => void;
+  savingClosing: boolean;
+  closingMsg: string;
+  onSaveClosing: (e: FormEvent) => void;
+}) {
+  return (
+    <div className="space-y-6">
+      {closingMsg && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+          {closingMsg}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-slate-900">
+              <Wallet className="h-4 w-4 text-blue-800" />
+              <span>Daily Cash Reconciliation (Net Cash Movement)</span>
+            </div>
+            <input
+              type="date"
+              value={closingDate}
+              onChange={(e) => onChangeClosingDate(e.target.value)}
+              className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+            />
+          </div>
+
+          <div className="divide-y divide-slate-100 text-sm">
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">+ Cash Sales</span>
+              <span className="font-mono-num text-emerald-700">
+                {formatINR(closingData.summary.cashSales)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">+ Udhaar Cash Collected</span>
+              <span className="font-mono-num text-emerald-700">
+                {formatINR(closingData.summary.udhaarCashCollected)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">- Cash Refunds Processed</span>
+              <span className="font-mono-num text-rose-700">
+                -{formatINR(closingData.summary.cashRefunds)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">- Cash Expenses</span>
+              <span className="font-mono-num text-rose-700">
+                -{formatINR(closingData.summary.cashExpenses)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between">
+              <span className="text-slate-600">- Cash Supplier Payments</span>
+              <span className="font-mono-num text-rose-700">
+                -{formatINR(closingData.summary.cashSupplierPayments)}
+              </span>
+            </div>
+            <div className="py-2.5 flex justify-between font-bold text-slate-900">
+              <span>Expected Daily Net Cash Movement</span>
+              <span className="font-mono-num">
+                {formatINR(closingData.summary.expectedCash)}
+              </span>
+            </div>
+            <div className="py-2 flex justify-between text-xs text-slate-500">
+              <span>
+                Expected Daily Net UPI Movement
+                {closingData.summary.upiRefunds > 0
+                  ? ` (-${formatINR(closingData.summary.upiRefunds)} UPI refunds)`
+                  : ''}
+              </span>
+              <span className="font-mono-num font-semibold text-slate-700">
+                {formatINR(closingData.summary.expectedUpi)}
+              </span>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+            Daily reconciliation measures net cash movement for this IST date only and does not include any opening drawer float or carried-forward balance from prior days—so it does not equal total physical cash in the drawer. Cash or UPI refunds processed today reduce today&apos;s net movement and may make it negative.
+          </div>
+
+          <form onSubmit={onSaveClosing} className="space-y-3 pt-2 border-t border-slate-100">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Counted Net Cash for Daily Reconciliation (₹) *
+              </label>
+              <input
+                required
+                type="number"
+                min="0"
+                step="0.01"
+                value={countedCash}
+                onChange={(e) => onChangeCountedCash(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-num"
+              />
+            </div>
+            <div className="flex justify-between text-xs bg-slate-50 rounded-lg px-3 py-2">
+              <span className="text-slate-600">Reconciliation Variance (Counted − Expected Net)</span>
+              <span
+                className={`font-mono-num font-bold ${
+                  Math.abs(Number(countedCash || 0) - closingData.summary.expectedCash) < 0.01
+                    ? 'text-emerald-700'
+                    : Number(countedCash || 0) >= closingData.summary.expectedCash
+                      ? 'text-blue-800'
+                      : 'text-rose-700'
+                }`}
+              >
+                {formatINR(Number(countedCash || 0) - closingData.summary.expectedCash)}
+              </span>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Reconciliation Note (Optional)
+              </label>
+              <input
+                value={closingNotes}
+                onChange={(e) => onChangeClosingNotes(e.target.value)}
+                placeholder="e.g. Verified daily cash receipts & UPI settlement"
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingClosing}
+              className="w-full py-2.5 text-sm font-medium bg-blue-900 hover:bg-blue-800 text-white rounded-lg cursor-pointer"
+            >
+              {savingClosing
+                ? 'Saving...'
+                : closingData.existingClosing
+                  ? 'Update Cash Reconciliation'
+                  : 'Save Daily Cash Reconciliation'}
+            </button>
+          </form>
+        </div>
+
+        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
+            Recent Daily Cash Reconciliation History
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="py-2.5 px-3 text-left">Date</th>
+                  <th className="py-2.5 px-3 text-right">Expected Net Cash</th>
+                  <th className="py-2.5 px-3 text-right">Counted</th>
+                  <th className="py-2.5 px-3 text-right">Variance</th>
+                  <th className="py-2.5 px-3 text-right">Net UPI</th>
+                  <th className="py-2.5 px-3 text-left">Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {closingData.history.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-slate-500">
+                      No daily cash reconciliations recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  closingData.history.map((h) => (
+                    <tr key={h.id}>
+                      <td className="py-2 px-3 font-mono-num whitespace-nowrap">
+                        {h.closingDate}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono-num">
+                        {formatINR(h.expectedCash)}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono-num font-semibold">
+                        {formatINR(h.countedCash)}
+                      </td>
+                      <td
+                        className={`py-2 px-3 text-right font-mono-num font-semibold ${
+                          Math.abs(h.variance) < 0.01
+                            ? 'text-emerald-700'
+                            : h.variance > 0
+                              ? 'text-blue-800'
+                              : 'text-rose-700'
+                        }`}
+                      >
+                        {formatINR(h.variance)}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono-num text-slate-600">
+                        {formatINR(h.expectedUpi)}
+                      </td>
+                      <td className="py-2 px-3 text-slate-500 max-w-[180px] truncate">
+                        {h.notes || '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ReportsPage() {
   const today = todayDateInput();
-  const thirtyDaysAgo = (() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 29);
-    return d.toISOString().slice(0, 10);
-  })();
+  const thirtyDaysAgo = addDaysToIsoDate(today, -29);
 
   const [from, setFrom] = useState(thirtyDaysAgo);
   const [to, setTo] = useState(today);
@@ -221,8 +610,10 @@ export function ReportsPage() {
   }, [from, to]);
 
   useEffect(() => {
-    void loadCashClosing(closingDate);
-  }, [closingDate]);
+    if (tab === 'cash_closing') {
+      void loadCashClosing(closingDate);
+    }
+  }, [tab, closingDate]);
 
   async function handleSaveClosing(e: FormEvent) {
     e.preventDefault();
@@ -373,7 +764,7 @@ export function ReportsPage() {
         {(
           [
             ['financial', 'Financial & Profit'],
-            ['cash_closing', 'Daily Cash Closing'],
+            ['cash_closing', 'Daily Cash Reconciliation'],
             ['sales', 'Daily & Monthly Sales'],
             ['products_rank', 'Best & Slow Products'],
             ['stock', 'Stock, Low & Expiry'],
@@ -406,335 +797,21 @@ export function ReportsPage() {
         </div>
       ) : (
         <div className="space-y-6">
-          {tab === 'financial' && (
-            <>
-              {/* Cashflow Separation Banner */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div className="bg-white border border-emerald-200 rounded-xl p-5">
-                  <div className="text-xs font-medium text-emerald-800">
-                    Actual Cash & UPI Received
-                  </div>
-                  <div className="text-2xl font-bold font-mono-num text-emerald-700 mt-2">
-                    {formatINR(data.financial.totalActualPaymentsReceived)}
-                  </div>
-                  <div className="text-xs text-slate-500 mt-2 space-y-1 font-mono-num">
-                    <div>Cash Received: {formatINR(data.financial.totalCashReceived)}</div>
-                    <div>UPI Received: {formatINR(data.financial.totalUpiReceived)}</div>
-                    <div>
-                      (Includes Udhaar Collected: {formatINR(data.financial.totalCustomerPaymentsReceived)})
-                    </div>
-                  </div>
-                </div>
-
-                <div className="bg-white border border-amber-200 rounded-xl p-5">
-                  <div className="text-xs font-medium text-amber-800">
-                    Credit Given (Not Counted as Cash)
-                  </div>
-                  <div className="text-2xl font-bold font-mono-num text-amber-700 mt-2">
-                    {formatINR(data.financial.creditSales)}
-                  </div>
-                  <div className="text-xs text-slate-500 mt-2 space-y-1 font-mono-num">
-                    <div>
-                      Total Shop Udhaar Pending: {formatINR(data.financial.outstandingCustomerUdhaar)}
-                    </div>
-                    <div>Total Billed Sales: {formatINR(data.financial.totalGrossSales)}</div>
-                  </div>
-                </div>
-
-                <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <div className="text-xs font-medium text-slate-500">
-                    Profit Estimate (Selected Period)
-                  </div>
-                  <div
-                    className={`text-2xl font-bold font-mono-num mt-2 ${
-                      data.financial.netProfitEstimate >= 0 ? 'text-blue-900' : 'text-rose-700'
-                    }`}
-                  >
-                    {formatINR(data.financial.netProfitEstimate)}
-                  </div>
-                  <div className="text-xs text-slate-500 mt-2 space-y-1 font-mono-num">
-                    <div>Gross Profit Est.: {formatINR(data.financial.estimatedGrossProfit)}</div>
-                    <div>Total Expenses: -{formatINR(data.financial.totalExpenses)}</div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
-                <h2 className="text-base font-semibold text-slate-900 mb-4">
-                  Complete Financial Statement ({data.range.from} to {data.range.to})
-                </h2>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
-                  <div className="divide-y divide-slate-100">
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Cash Sales</span>
-                      <span className="font-mono-num font-medium">{formatINR(data.financial.cashSales)}</span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">UPI Sales</span>
-                      <span className="font-mono-num font-medium">{formatINR(data.financial.upiSales)}</span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Credit (Udhaar) Sales Given</span>
-                      <span className="font-mono-num font-medium text-amber-700">
-                        {formatINR(data.financial.creditSales)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between font-semibold">
-                      <span>Total Gross Sales</span>
-                      <span className="font-mono-num">{formatINR(data.financial.totalGrossSales)}</span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Cash Refunds Issued</span>
-                      <span className="font-mono-num text-rose-700">
-                        -{formatINR(data.financial.cashRefunds)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">UPI Refunds Issued</span>
-                      <span className="font-mono-num text-rose-700">
-                        -{formatINR(data.financial.upiRefunds)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between font-semibold text-slate-900">
-                      <span>Net Sales (After Refunds)</span>
-                      <span className="font-mono-num">{formatINR(data.financial.netSales)}</span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Udhaar Payments Received (Cash)</span>
-                      <span className="font-mono-num text-emerald-700">
-                        {formatINR(data.financial.udhaarPaymentsCash)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Udhaar Payments Received (UPI)</span>
-                      <span className="font-mono-num text-emerald-700">
-                        {formatINR(data.financial.udhaarPaymentsUpi)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="divide-y divide-slate-100">
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Inventory Purchases (Period)</span>
-                      <span className="font-mono-num">{formatINR(data.financial.inventoryPurchasesTotal)}</span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Supplier Payments Made (Period)</span>
-                      <span className="font-mono-num">{formatINR(data.financial.supplierPaymentsMade)}</span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Total Shop Expenses</span>
-                      <span className="font-mono-num text-rose-700">
-                        {formatINR(data.financial.totalExpenses)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Outstanding Supplier Payables (All Time)</span>
-                      <span className="font-mono-num text-rose-700">
-                        {formatINR(data.financial.outstandingSupplierPayments)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">Outstanding Customer Udhaar (All Time)</span>
-                      <span className="font-mono-num text-amber-700">
-                        {formatINR(data.financial.outstandingCustomerUdhaar)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between font-bold text-slate-900">
-                      <span>Estimated Net Profit</span>
-                      <span className="font-mono-num">{formatINR(data.financial.netProfitEstimate)}</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
+          {tab === 'financial' && <FinancialSummaryPanel data={data} />}
 
           {tab === 'cash_closing' && closingData && (
-            <div className="space-y-6">
-              {closingMsg && (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
-                  {closingMsg}
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 font-semibold text-slate-900">
-                      <Wallet className="h-4 w-4 text-blue-800" />
-                      <span>Daily Cash Register Closing</span>
-                    </div>
-                    <input
-                      type="date"
-                      value={closingDate}
-                      onChange={(e) => setClosingDate(e.target.value)}
-                      className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
-                    />
-                  </div>
-
-                  <div className="divide-y divide-slate-100 text-sm">
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">+ Cash Sales</span>
-                      <span className="font-mono-num text-emerald-700">
-                        {formatINR(closingData.summary.cashSales)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">+ Udhaar Cash Collected</span>
-                      <span className="font-mono-num text-emerald-700">
-                        {formatINR(closingData.summary.udhaarCashCollected)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">- Cash Refunds</span>
-                      <span className="font-mono-num text-rose-700">
-                        -{formatINR(closingData.summary.cashRefunds)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">- Cash Expenses</span>
-                      <span className="font-mono-num text-rose-700">
-                        -{formatINR(closingData.summary.cashExpenses)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between">
-                      <span className="text-slate-600">- Cash Supplier Payments</span>
-                      <span className="font-mono-num text-rose-700">
-                        -{formatINR(closingData.summary.cashSupplierPayments)}
-                      </span>
-                    </div>
-                    <div className="py-2.5 flex justify-between font-bold text-slate-900">
-                      <span>Expected Cash in Drawer</span>
-                      <span className="font-mono-num">
-                        {formatINR(closingData.summary.expectedCash)}
-                      </span>
-                    </div>
-                    <div className="py-2 flex justify-between text-xs text-slate-500">
-                      <span>
-                        Expected UPI Receipts (Net{closingData.summary.upiRefunds > 0 ? `, -${formatINR(closingData.summary.upiRefunds)} refunds` : ''})
-                      </span>
-                      <span className="font-mono-num font-semibold text-slate-700">
-                        {formatINR(closingData.summary.expectedUpi)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <form onSubmit={handleSaveClosing} className="space-y-3 pt-2 border-t border-slate-100">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Actual Counted Drawer Cash (₹) *
-                      </label>
-                      <input
-                        required
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        value={countedCash}
-                        onChange={(e) => setCountedCash(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-num"
-                      />
-                    </div>
-                    <div className="flex justify-between text-xs bg-slate-50 rounded-lg px-3 py-2">
-                      <span className="text-slate-600">Variance (Counted − Expected)</span>
-                      <span
-                        className={`font-mono-num font-bold ${
-                          Math.abs(Number(countedCash || 0) - closingData.summary.expectedCash) < 0.01
-                            ? 'text-emerald-700'
-                            : Number(countedCash || 0) >= closingData.summary.expectedCash
-                              ? 'text-blue-800'
-                              : 'text-rose-700'
-                        }`}
-                      >
-                        {formatINR(Number(countedCash || 0) - closingData.summary.expectedCash)}
-                      </span>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Closing Note (Optional)
-                      </label>
-                      <input
-                        value={closingNotes}
-                        onChange={(e) => setClosingNotes(e.target.value)}
-                        placeholder="e.g. Verified physical cash box & UPI settlement"
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={savingClosing}
-                      className="w-full py-2.5 text-sm font-medium bg-blue-900 hover:bg-blue-800 text-white rounded-lg cursor-pointer"
-                    >
-                      {savingClosing
-                        ? 'Saving...'
-                        : closingData.existingClosing
-                          ? 'Update Cash Closing'
-                          : 'Save Daily Cash Closing'}
-                    </button>
-                  </form>
-                </div>
-
-                <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-                  <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
-                    Recent Cash Closing History
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs">
-                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                        <tr>
-                          <th className="py-2.5 px-3 text-left">Date</th>
-                          <th className="py-2.5 px-3 text-right">Expected Cash</th>
-                          <th className="py-2.5 px-3 text-right">Counted</th>
-                          <th className="py-2.5 px-3 text-right">Variance</th>
-                          <th className="py-2.5 px-3 text-right">UPI</th>
-                          <th className="py-2.5 px-3 text-left">Notes</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {closingData.history.length === 0 ? (
-                          <tr>
-                            <td colSpan={6} className="py-8 text-center text-slate-500">
-                              No daily cash closings recorded yet.
-                            </td>
-                          </tr>
-                        ) : (
-                          closingData.history.map((h) => (
-                            <tr key={h.id}>
-                              <td className="py-2 px-3 font-mono-num whitespace-nowrap">
-                                {h.closingDate}
-                              </td>
-                              <td className="py-2 px-3 text-right font-mono-num">
-                                {formatINR(h.expectedCash)}
-                              </td>
-                              <td className="py-2 px-3 text-right font-mono-num font-semibold">
-                                {formatINR(h.countedCash)}
-                              </td>
-                              <td
-                                className={`py-2 px-3 text-right font-mono-num font-semibold ${
-                                  Math.abs(h.variance) < 0.01
-                                    ? 'text-emerald-700'
-                                    : h.variance > 0
-                                      ? 'text-blue-800'
-                                      : 'text-rose-700'
-                                }`}
-                              >
-                                {formatINR(h.variance)}
-                              </td>
-                              <td className="py-2 px-3 text-right font-mono-num text-slate-600">
-                                {formatINR(h.expectedUpi)}
-                              </td>
-                              <td className="py-2 px-3 text-slate-500 max-w-[180px] truncate">
-                                {h.notes || '—'}
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <DailyCashClosingPanel
+              closingDate={closingDate}
+              onChangeClosingDate={setClosingDate}
+              closingData={closingData}
+              countedCash={countedCash}
+              onChangeCountedCash={setCountedCash}
+              closingNotes={closingNotes}
+              onChangeClosingNotes={setClosingNotes}
+              savingClosing={savingClosing}
+              closingMsg={closingMsg}
+              onSaveClosing={handleSaveClosing}
+            />
           )}
 
           {tab === 'sales' && (
@@ -772,16 +849,19 @@ export function ReportsPage() {
               </div>
 
               <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
-                  Monthly Sales & Expenses
+                <div className="px-5 py-3.5 border-b border-slate-200">
+                  <div className="font-semibold text-slate-900">Monthly Net Sales & Expenses (IST)</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Reflects gross sales minus refunds processed in each IST month (can be negative in refund-only months).
+                  </div>
                 </div>
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
                       <th className="py-2.5 px-3 text-left">Month</th>
-                      <th className="py-2.5 px-3 text-right">Cash/UPI</th>
+                      <th className="py-2.5 px-3 text-right">Net Cash/UPI</th>
                       <th className="py-2.5 px-3 text-right">Credit</th>
-                      <th className="py-2.5 px-3 text-right">Total Sales</th>
+                      <th className="py-2.5 px-3 text-right">Net Sales</th>
                       <th className="py-2.5 px-3 text-right">Expenses</th>
                     </tr>
                   </thead>

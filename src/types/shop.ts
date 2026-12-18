@@ -260,6 +260,7 @@ export interface CloudBackupStatus {
   bucket: string;
   isPrivate: boolean | null;
   cloudBackupCount: number | null;
+  fileSizeLimitBytes?: number | null;
   message: string;
   checkedAt: string;
 }
@@ -274,6 +275,7 @@ export interface BackupLog {
   rowCounts: Record<string, number>;
   retentionDays: number;
   errorMessage?: string;
+  deletionState?: string;
   triggeredByEmail?: string;
   notes?: string;
   createdAt: string;
@@ -283,6 +285,26 @@ export interface BackupLog {
   cloudAvailable?: boolean;
   cloudBucket?: string | null;
   cloudSizeBytes?: number | null;
+  cloudUploaded?: boolean;
+  cloudSizeVerified?: boolean;
+  cloudChecksumVerified?: boolean;
+  cloudVerificationStatus?:
+    | 'checksum_verified'
+    | 'size_verified'
+    | 'uploaded'
+    | 'local_only'
+    | 'failed';
+}
+
+export interface ScheduledBackupAlert {
+  hasActiveFailure: boolean;
+  failedAt: string | null;
+  status: string | null;
+  reason: string | null;
+  localBackupRetained: boolean;
+  lastFailureId: number | null;
+  lastScheduledSuccessAt: string | null;
+  lastBackupSuccessAt: string | null;
 }
 
 export interface DailyCashClosing {

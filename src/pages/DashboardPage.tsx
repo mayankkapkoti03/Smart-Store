@@ -9,11 +9,12 @@ import {
   Wallet,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import type { NavSection } from '../types/shop.ts';
+import type { NavSection, ShopUser } from '../types/shop.ts';
+import { getDashboardActionPermissions } from '../utils/rbac.ts';
 import { formatDateTime, formatINR, formatQty } from '../utils/format.ts';
 import { MonthlySalesChart, WeeklySalesChart } from '../components/Charts.tsx';
 
-interface DashboardData {
+export interface DashboardData {
   kpis: {
     totalActiveProducts: number;
     totalUnitsInStock: number;
@@ -104,9 +105,11 @@ interface DashboardData {
 export function DashboardPage({
   onNavigate,
   userRole,
+  currentUser,
 }: {
   onNavigate: (section: NavSection, customerId?: number) => void;
   userRole: string;
+  currentUser?: ShopUser | null;
 }) {
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -186,8 +189,39 @@ export function DashboardPage({
     );
   }
 
+  return (
+    <DashboardView
+      data={data}
+      userRole={userRole}
+      currentUser={currentUser}
+      seeding={seeding}
+      onNavigate={onNavigate}
+      onSeedSample={() => void handleSeedSample()}
+      onQuickAddReorder={(productId, orderQty) => void handleQuickAddReorder(productId, orderQty)}
+    />
+  );
+}
+
+export function DashboardView({
+  data,
+  userRole,
+  currentUser,
+  seeding = false,
+  onNavigate,
+  onSeedSample,
+  onQuickAddReorder,
+}: {
+  data: DashboardData;
+  userRole: string;
+  currentUser?: ShopUser | null;
+  seeding?: boolean;
+  onNavigate: (section: NavSection, customerId?: number) => void;
+  onSeedSample: () => void;
+  onQuickAddReorder: (productId: number, orderQty: number) => void;
+}) {
   const { kpis } = data;
   const isEmptyShop = kpis.totalActiveProducts === 0;
+  const perms = getDashboardActionPermissions(currentUser, userRole);
 
   return (
     <div className="space-y-6">
@@ -198,24 +232,30 @@ export function DashboardPage({
             Live stock, daily cashflow, profit estimate, and customer udhaar at a glance.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => onNavigate('sales')}
-            className="inline-flex items-center gap-2 px-4 py-2.5 bg-blue-900 hover:bg-blue-800 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <ShoppingCart className="h-4 w-4" />
-            <span>New Sale Bill</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('udhaar')}
-            className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Wallet className="h-4 w-4" />
-            <span>Record Udhaar / Payment</span>
-          </button>
-        </div>
+        {(perms.canBill || perms.canAccessCustomers) && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {perms.canBill && (
+              <button
+                type="button"
+                onClick={() => onNavigate('sales')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 bg-blue-900 hover:bg-blue-800 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ShoppingCart className="h-4 w-4" />
+                <span>New Sale Bill</span>
+              </button>
+            )}
+            {perms.canAccessCustomers && (
+              <button
+                type="button"
+                onClick={() => onNavigate('udhaar')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Wallet className="h-4 w-4" />
+                <span>Record Udhaar / Payment</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {isEmptyShop && (
@@ -228,25 +268,29 @@ export function DashboardPage({
               Your database is ready. Add your first products manually or load sample Indian retail shop items (Maggi, Tata Salt, Amul Butter, sample customers & udhaar) to test all workflows right away.
             </p>
           </div>
-          <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => onNavigate('products')}
-              className="px-4 py-2 text-sm font-medium border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
-            >
-              Add Product
-            </button>
-            {userRole === 'admin' && (
-              <button
-                type="button"
-                onClick={() => void handleSeedSample()}
-                disabled={seeding}
-                className="px-4 py-2 text-sm font-medium bg-blue-900 hover:bg-blue-800 disabled:opacity-60 text-white rounded-lg cursor-pointer whitespace-nowrap"
-              >
-                {seeding ? 'Loading Sample Data...' : 'Load Sample Store Data'}
-              </button>
-            )}
-          </div>
+          {(perms.canAccessProducts || perms.canSeedSample) && (
+            <div className="flex items-center gap-3 shrink-0">
+              {perms.canAccessProducts && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('products')}
+                  className="px-4 py-2 text-sm font-medium border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                >
+                  Add Product
+                </button>
+              )}
+              {perms.canSeedSample && (
+                <button
+                  type="button"
+                  onClick={onSeedSample}
+                  disabled={seeding}
+                  className="px-4 py-2 text-sm font-medium bg-blue-900 hover:bg-blue-800 disabled:opacity-60 text-white rounded-lg cursor-pointer whitespace-nowrap"
+                >
+                  {seeding ? 'Loading Sample Data...' : 'Load Sample Store Data'}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -341,37 +385,65 @@ export function DashboardPage({
           <IndianRupee className="h-5 w-5 text-emerald-700" />
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('inventory')}
-          className="bg-white border border-amber-200 hover:border-amber-300 rounded-xl p-4 flex items-center justify-between text-left cursor-pointer transition-colors"
-        >
-          <div>
-            <div className="text-xs text-amber-700 font-medium">Products Running Low</div>
-            <div className="text-xl font-bold font-mono-num text-amber-800 mt-1">
-              {kpis.lowStockCount} items
+        {perms.canManageInventory ? (
+          <button
+            type="button"
+            onClick={() => onNavigate('inventory')}
+            className="bg-white border border-amber-200 hover:border-amber-300 rounded-xl p-4 flex items-center justify-between text-left cursor-pointer transition-colors"
+          >
+            <div>
+              <div className="text-xs text-amber-700 font-medium">Products Running Low</div>
+              <div className="text-xl font-bold font-mono-num text-amber-800 mt-1">
+                {kpis.lowStockCount} items
+              </div>
+              <div className="text-xs text-slate-500 mt-0.5">Click to review reorder list</div>
             </div>
-            <div className="text-xs text-slate-500 mt-0.5">Click to review reorder list</div>
+            <AlertTriangle className="h-5 w-5 text-amber-600" />
+          </button>
+        ) : (
+          <div className="bg-white border border-amber-200 rounded-xl p-4 flex items-center justify-between">
+            <div>
+              <div className="text-xs text-amber-700 font-medium">Products Running Low</div>
+              <div className="text-xl font-bold font-mono-num text-amber-800 mt-1">
+                {kpis.lowStockCount} items
+              </div>
+              <div className="text-xs text-slate-500 mt-0.5">Low stock threshold alert</div>
+            </div>
+            <AlertTriangle className="h-5 w-5 text-amber-600" />
           </div>
-          <AlertTriangle className="h-5 w-5 text-amber-600" />
-        </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate('inventory')}
-          className="bg-white border border-rose-200 hover:border-rose-300 rounded-xl p-4 flex items-center justify-between text-left cursor-pointer transition-colors"
-        >
-          <div>
-            <div className="text-xs text-rose-700 font-medium">Out-of-Stock Products</div>
-            <div className="text-xl font-bold font-mono-num text-rose-800 mt-1">
-              {kpis.outOfStockCount} items
+        {perms.canManageInventory ? (
+          <button
+            type="button"
+            onClick={() => onNavigate('inventory')}
+            className="bg-white border border-rose-200 hover:border-rose-300 rounded-xl p-4 flex items-center justify-between text-left cursor-pointer transition-colors"
+          >
+            <div>
+              <div className="text-xs text-rose-700 font-medium">Out-of-Stock Products</div>
+              <div className="text-xl font-bold font-mono-num text-rose-800 mt-1">
+                {kpis.outOfStockCount} items
+              </div>
+              <div className="text-xs text-slate-500 mt-0.5">
+                {kpis.expiringCount} expiring within 30d
+              </div>
             </div>
-            <div className="text-xs text-slate-500 mt-0.5">
-              {kpis.expiringCount} expiring within 30d
+            <AlertTriangle className="h-5 w-5 text-rose-600" />
+          </button>
+        ) : (
+          <div className="bg-white border border-rose-200 rounded-xl p-4 flex items-center justify-between">
+            <div>
+              <div className="text-xs text-rose-700 font-medium">Out-of-Stock Products</div>
+              <div className="text-xl font-bold font-mono-num text-rose-800 mt-1">
+                {kpis.outOfStockCount} items
+              </div>
+              <div className="text-xs text-slate-500 mt-0.5">
+                {kpis.expiringCount} expiring within 30d
+              </div>
             </div>
+            <AlertTriangle className="h-5 w-5 text-rose-600" />
           </div>
-          <AlertTriangle className="h-5 w-5 text-rose-600" />
-        </button>
+        )}
       </div>
 
       {/* Charts */}
@@ -399,13 +471,15 @@ export function DashboardPage({
                 At or below minimum stock threshold — confirm before ordering
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('inventory')}
-              className="text-xs font-medium text-blue-800 hover:underline cursor-pointer whitespace-nowrap"
-            >
-              Open Reorder List
-            </button>
+            {perms.canManageInventory && (
+              <button
+                type="button"
+                onClick={() => onNavigate('inventory')}
+                className="text-xs font-medium text-blue-800 hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Open Reorder List
+              </button>
+            )}
           </div>
 
           {data.reorderProducts.length === 0 ? (
@@ -438,17 +512,23 @@ export function DashboardPage({
                       </span>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleQuickAddReorder(item.id, item.recommendedReorderQty)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
-                      item.inReorderList
-                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                        : 'bg-slate-900 text-white hover:bg-slate-800'
-                    }`}
-                  >
-                    {item.inReorderList ? 'In Reorder List' : 'Add to Reorder'}
-                  </button>
+                  {perms.canManageInventory ? (
+                    <button
+                      type="button"
+                      onClick={() => onQuickAddReorder(item.id, item.recommendedReorderQty)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                        item.inReorderList
+                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                          : 'bg-slate-900 text-white hover:bg-slate-800'
+                      }`}
+                    >
+                      {item.inReorderList ? 'In Reorder List' : 'Add to Reorder'}
+                    </button>
+                  ) : (
+                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap shrink-0">
+                      {item.inReorderList ? 'In Reorder List' : 'View Only'}
+                    </span>
+                  )}
                 </div>
               ))}
             </div>
@@ -462,13 +542,15 @@ export function DashboardPage({
               <h2 className="text-base font-semibold text-slate-900">Pending Customer Udhaar</h2>
               <p className="text-xs text-slate-500">Highest outstanding customer balances</p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('reminders')}
-              className="text-xs font-medium text-blue-800 hover:underline cursor-pointer whitespace-nowrap"
-            >
-              Send Reminders
-            </button>
+            {perms.canAccessCustomers && (
+              <button
+                type="button"
+                onClick={() => onNavigate('reminders')}
+                className="text-xs font-medium text-blue-800 hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Send Reminders
+              </button>
+            )}
           </div>
 
           {data.pendingCustomerPayments.length === 0 ? (
@@ -491,13 +573,15 @@ export function DashboardPage({
                     <span className="text-sm font-semibold text-amber-700 font-mono-num">
                       {formatINR(cust.outstandingBalance)}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('udhaar', cust.id)}
-                      className="px-3 py-1.5 text-xs font-medium border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg cursor-pointer whitespace-nowrap"
-                    >
-                      Open Ledger
-                    </button>
+                    {perms.canAccessCustomers && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('udhaar', cust.id)}
+                        className="px-3 py-1.5 text-xs font-medium border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        Open Ledger
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

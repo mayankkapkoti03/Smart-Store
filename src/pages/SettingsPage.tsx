@@ -15,15 +15,19 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import { ScheduledBackupWarningBanner } from '../components/ScheduledBackupWarningBanner.tsx';
 import type {
   BackupLog,
   CloudBackupStatus,
   PermissionKey,
+  ScheduledBackupAlert,
   ShopSettings,
   ShopUser,
   UserPermissions,
 } from '../types/shop.ts';
-import { formatDateTime } from '../utils/format.ts';
+import { formatDateTime, todayDateInput } from '../utils/format.ts';
+
+export { ScheduledBackupWarningBanner };
 
 interface AuditRow {
   id: number;
@@ -40,14 +44,15 @@ interface AuditRow {
 
 interface DbHealthInfo {
   status: string;
-  latencyMs: number;
-  counts: {
+  latencyMs?: number;
+  counts?: {
     users: number;
     products: number;
     customers: number;
     sales: number;
   };
-  latestBackup: BackupLog | null;
+  latestBackup?: BackupLog | null;
+  scheduledBackupAlert?: ScheduledBackupAlert | null;
 }
 
 const PERMISSION_LABELS: Array<{ key: PermissionKey; label: string }> = [
@@ -83,9 +88,11 @@ const DEFAULT_STAFF_PERMS: UserPermissions = {
 export function SettingsPage({
   currentUser,
   onSettingsUpdated,
+  onBackupAlertChanged,
 }: {
   currentUser: ShopUser;
   onSettingsUpdated: (s: ShopSettings) => void;
+  onBackupAlertChanged?: (alert: ScheduledBackupAlert | null) => void;
 }) {
   const [settings, setSettings] = useState<ShopSettings | null>(null);
   const [users, setUsers] = useState<ShopUser[]>([]);
@@ -95,6 +102,9 @@ export function SettingsPage({
   const [cloudStatus, setCloudStatus] = useState<CloudBackupStatus | null>(null);
   const [lastSuccessfulBackup, setLastSuccessfulBackup] = useState<BackupLog | null>(null);
   const [latestBackup, setLatestBackup] = useState<BackupLog | null>(null);
+  const [scheduledBackupAlert, setScheduledBackupAlert] = useState<ScheduledBackupAlert | null>(
+    null
+  );
   const [backupStorageInfo, setBackupStorageInfo] = useState<{
     provider?: string;
     storageMode: string;
@@ -165,11 +175,19 @@ export function SettingsPage({
       setCloudStatus(json.cloudStatus ?? null);
       setLastSuccessfulBackup(json.lastSuccessfulBackup ?? null);
       setLatestBackup(json.latestBackup ?? null);
+      const nextAlert: ScheduledBackupAlert | null = json.scheduledBackupAlert ?? null;
+      setScheduledBackupAlert(nextAlert);
+      onBackupAlertChanged?.(nextAlert);
       if (json.backupRetentionDays) setRetentionDays(json.backupRetentionDays);
       if (json.backupStorageInfo) setBackupStorageInfo(json.backupStorageInfo);
 
       if (healthRes.ok) {
-        setDbHealth(await healthRes.json());
+        const healthJson: DbHealthInfo = await healthRes.json();
+        setDbHealth(healthJson);
+        if (!json.scheduledBackupAlert && healthJson.scheduledBackupAlert) {
+          setScheduledBackupAlert(healthJson.scheduledBackupAlert);
+          onBackupAlertChanged?.(healthJson.scheduledBackupAlert);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load settings');
@@ -272,6 +290,9 @@ export function SettingsPage({
       setCloudStatus(json.cloudStatus ?? null);
       setLastSuccessfulBackup(json.lastSuccessfulBackup ?? null);
       setLatestBackup(json.latestBackup ?? null);
+      const refreshedAlert: ScheduledBackupAlert | null = json.scheduledBackupAlert ?? null;
+      setScheduledBackupAlert(refreshedAlert);
+      onBackupAlertChanged?.(refreshedAlert);
       if (json.retentionDays) setRetentionDays(json.retentionDays);
       if (json.backupStorageInfo) setBackupStorageInfo(json.backupStorageInfo);
     } catch (err) {
@@ -386,8 +407,15 @@ export function SettingsPage({
     try {
       const res = await authFetch(`/api/backups/${backup.id}`, { method: 'DELETE' });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to delete backup');
-      setMessage(`Deleted backup ${backup.fileName}.`);
+      if (!res.ok) {
+        await handleRefreshBackupStatus();
+        throw new Error(json.error || 'Failed to delete backup');
+      }
+      setMessage(
+        json.alreadyDeleted
+          ? `Backup ${backup.fileName} was already deleted.`
+          : `Deleted backup ${backup.fileName}.`
+      );
       await loadSettings();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete backup');
@@ -406,7 +434,7 @@ export function SettingsPage({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `coco-smart-store-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `coco-smart-store-backup-${todayDateInput()}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -470,13 +498,19 @@ export function SettingsPage({
               <div className="text-sm font-semibold text-slate-900">
                 Database Health: <span className="text-emerald-700 uppercase">{dbHealth.status}</span>
               </div>
-              <div className="text-xs text-slate-500 font-mono-num mt-0.5">
-                Latency: {dbHealth.latencyMs}ms · {dbHealth.counts.products} products ·{' '}
-                {dbHealth.counts.customers} customers · {dbHealth.counts.sales} bills
-              </div>
+              {isAdmin && dbHealth.counts && typeof dbHealth.latencyMs === 'number' ? (
+                <div className="text-xs text-slate-500 font-mono-num mt-0.5">
+                  Latency: {dbHealth.latencyMs}ms · {dbHealth.counts.products} products ·{' '}
+                  {dbHealth.counts.customers} customers · {dbHealth.counts.sales} bills
+                </div>
+              ) : (
+                <div className="text-xs text-slate-500 mt-0.5">
+                  Database connection verified
+                </div>
+              )}
             </div>
           </div>
-          {dbHealth.latestBackup && (
+          {isAdmin && dbHealth.latestBackup && (
             <div className="text-xs text-slate-500 font-mono-num">
               Latest backup: {formatDateTime(dbHealth.latestBackup.createdAt)}
             </div>
@@ -816,17 +850,19 @@ export function SettingsPage({
                 <div className="mt-1 flex items-center gap-2">
                   <span
                     className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold ${
-                      cloudStatus?.status === 'connected'
+                      cloudStatus?.status === 'connected' && cloudStatus.isPrivate === true
                         ? 'bg-emerald-100 text-emerald-800'
                         : cloudStatus?.status === 'error'
                           ? 'bg-rose-100 text-rose-800'
                           : 'bg-amber-100 text-amber-800'
                     }`}
                   >
-                    {cloudStatus?.status === 'connected'
-                      ? 'Connected (Private)'
+                    {cloudStatus?.status === 'connected' && cloudStatus.isPrivate === true
+                      ? 'Connected (Private Verified)'
                       : cloudStatus?.status === 'error'
-                        ? 'Connection Error'
+                        ? cloudStatus.isPrivate === false
+                          ? 'Blocked: Public Bucket'
+                          : 'Privacy / Connection Error'
                         : 'Not Configured'}
                   </span>
                 </div>
@@ -859,16 +895,24 @@ export function SettingsPage({
                       className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold uppercase ${
                         latestBackup.status === 'success'
                           ? 'bg-emerald-100 text-emerald-800'
-                          : latestBackup.status === 'cloud_failed'
+                          : latestBackup.status === 'cloud_size_only' ||
+                              latestBackup.status === 'cloud_unverified' ||
+                              latestBackup.status === 'cloud_failed'
                             ? 'bg-amber-100 text-amber-800'
                             : 'bg-rose-100 text-rose-800'
                       }`}
                     >
-                      {latestBackup.status === 'success'
-                        ? 'Verified Success'
-                        : latestBackup.status === 'cloud_failed'
-                          ? 'Cloud Failed · Local Kept'
-                          : 'Failed'}
+                      {latestBackup.cloudVerificationStatus === 'checksum_verified'
+                        ? 'Checksum Verified'
+                        : latestBackup.cloudVerificationStatus === 'size_verified'
+                          ? 'Size Verified Only'
+                          : latestBackup.cloudVerificationStatus === 'uploaded'
+                            ? 'Uploaded (Unverified)'
+                            : latestBackup.status === 'success'
+                              ? 'Local Verified'
+                              : latestBackup.status === 'cloud_failed'
+                                ? 'Cloud Failed · Local Kept'
+                                : 'Failed'}
                     </span>
                   ) : (
                     <span className="text-sm font-medium text-slate-500">No backups</span>
@@ -880,7 +924,14 @@ export function SettingsPage({
               </div>
             </div>
 
-            {/* Clear Cloud / Backup Error Banners */}
+            {/* Clear Scheduled / Cloud / Backup Error Banners */}
+            <ScheduledBackupWarningBanner
+              alert={scheduledBackupAlert}
+              isAdmin={isAdmin}
+              runningBackup={runningBackup}
+              onRetryBackup={() => void handleRunServerBackup()}
+            />
+
             {cloudStatus?.status === 'error' && (
               <div className="rounded-lg bg-rose-50 border border-rose-200 p-3.5 text-xs text-rose-800 flex items-start gap-2.5">
                 <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0 mt-0.5" />
@@ -891,15 +942,19 @@ export function SettingsPage({
               </div>
             )}
 
-            {latestBackup && latestBackup.status !== 'success' && latestBackup.errorMessage && (
-              <div className="rounded-lg bg-rose-50 border border-rose-200 p-3.5 text-xs text-rose-800 flex items-start gap-2.5">
-                <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0 mt-0.5" />
-                <div>
-                  <span className="font-semibold">Latest Backup Issue:</span>{' '}
-                  {latestBackup.errorMessage}
+            {latestBackup &&
+              latestBackup.status !== 'success' &&
+              latestBackup.errorMessage &&
+              (!scheduledBackupAlert?.hasActiveFailure ||
+                scheduledBackupAlert.lastFailureId !== latestBackup.id) && (
+                <div className="rounded-lg bg-rose-50 border border-rose-200 p-3.5 text-xs text-rose-800 flex items-start gap-2.5">
+                  <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-semibold">Latest Backup Issue:</span>{' '}
+                    {latestBackup.errorMessage}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
             {backupStorageInfo?.warning && (
               <div className="rounded-lg bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-800">
@@ -932,7 +987,36 @@ export function SettingsPage({
                       const successCount = backups.filter((item) => item.status === 'success').length;
                       return backups.map((b) => {
                         const isLastVerified = b.status === 'success' && successCount <= 1;
-                        const canReadFile = b.localAvailable || b.cloudAvailable || b.status === 'success' || b.status === 'cloud_failed';
+                        const isDeletionInFlightOrPartial =
+                          b.status === 'deleting' ||
+                          b.status === 'delete_partial' ||
+                          b.status === 'deleted';
+                        const canReadFile =
+                          !isDeletionInFlightOrPartial &&
+                          (b.localAvailable ||
+                            b.cloudAvailable ||
+                            b.status === 'success' ||
+                            b.status === 'cloud_failed' ||
+                            b.status === 'cloud_size_only' ||
+                            b.status === 'cloud_unverified');
+                        const verificationBadgeLabel =
+                          b.status === 'deleting'
+                            ? 'Deleting Pending'
+                            : b.status === 'delete_partial'
+                              ? 'Partial Delete · Retry'
+                              : b.status === 'deleted'
+                                ? 'Deleted'
+                                : b.cloudVerificationStatus === 'checksum_verified'
+                                  ? 'Checksum Verified'
+                                  : b.cloudVerificationStatus === 'size_verified'
+                                    ? 'Size Verified Only'
+                                    : b.cloudVerificationStatus === 'uploaded'
+                                      ? 'Uploaded (Unverified)'
+                                      : b.status === 'success'
+                                        ? 'Local Verified'
+                                        : b.status === 'cloud_failed'
+                                          ? 'Cloud Failed (Local)'
+                                          : b.status;
                         return (
                           <tr key={b.id}>
                             <td className="py-2.5 px-3 text-slate-500 whitespace-nowrap">
@@ -954,12 +1038,15 @@ export function SettingsPage({
                                 className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold uppercase ${
                                   b.status === 'success'
                                     ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                    : b.status === 'cloud_failed'
+                                    : b.status === 'cloud_failed' ||
+                                        b.status === 'cloud_size_only' ||
+                                        b.status === 'cloud_unverified' ||
+                                        b.status === 'deleting'
                                       ? 'bg-amber-50 text-amber-800 border border-amber-200'
                                       : 'bg-rose-50 text-rose-700 border border-rose-200'
                                 }`}
                               >
-                                {b.status === 'cloud_failed' ? 'Cloud Failed (Local)' : b.status}
+                                {verificationBadgeLabel}
                               </span>
                               <div className="text-[11px] text-slate-500 mt-1">
                                 {b.storageLocation === 'supabase+local'
@@ -1019,12 +1106,17 @@ export function SettingsPage({
                                 title={
                                   isLastVerified
                                     ? 'The last known-good verified backup cannot be deleted.'
-                                    : 'Delete this backup'
+                                    : b.status === 'delete_partial' || b.status === 'deleting'
+                                      ? 'Retry backup deletion cleanup'
+                                      : 'Delete this backup'
                                 }
                                 onClick={() => void handleDeleteBackup(b)}
                                 className="inline-flex items-center gap-1 px-2 py-1 border border-slate-200 rounded hover:bg-rose-50 hover:text-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-600 cursor-pointer"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
+                                {(b.status === 'delete_partial' || b.status === 'deleting') && (
+                                  <span>Retry</span>
+                                )}
                               </button>
                             </td>
                           </tr>

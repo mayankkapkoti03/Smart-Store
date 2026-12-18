@@ -4,6 +4,7 @@ import { db } from '../../db/index.ts';
 import {
   creditTransactions,
   customers,
+  dailyCashClosings,
   products,
   saleItems,
   salePayments,
@@ -19,15 +20,18 @@ import {
 } from '../../middleware/auth.ts';
 import {
   HttpError,
+  getPgErrorInfo,
   handleRouteError,
   logAudit,
   roundMoney,
+  toIstDateStr,
   todayIsoDate,
   toMoneyStr,
   toNum,
   toQtyStr,
   validateIsoDate,
 } from '../helpers.ts';
+import { recalculateCustomerBalances } from './customers.ts';
 
 const router = Router();
 
@@ -239,6 +243,18 @@ router.post('/', requireAuth, requirePermission('canBill'), async (req: AuthRequ
     }
     const notes = typeof b.notes === 'string' ? b.notes.trim() : '';
 
+    const rawIdempotencyKey = b.idempotencyKey;
+    if (
+      rawIdempotencyKey !== undefined &&
+      rawIdempotencyKey !== null &&
+      typeof rawIdempotencyKey !== 'string'
+    ) {
+      throw new HttpError(400, 'idempotencyKey must be a string');
+    }
+    const trimmedIdempotencyKey =
+      typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+    const idempotencyKey = trimmedIdempotencyKey ? trimmedIdempotencyKey.slice(0, 128) : null;
+
     // 1. Consolidate duplicate product IDs BEFORE locking and validating stock
     interface ConsolidatedRequestItem {
       productId: number;
@@ -300,15 +316,264 @@ router.post('/', requireAuth, requirePermission('canBill'), async (req: AuthRequ
     }
 
     const sortedProductIds = Array.from(consolidatedMap.keys()).sort((a, b) => a - b);
+    const sortedRequestItems = sortedProductIds.map((pid) => consolidatedMap.get(pid)!);
 
-    const created = await db.transaction(async (tx) => {
-      // Lock product rows deterministically to prevent concurrent overselling & deadlocks
-      const lockedProducts = await tx
-        .select()
-        .from(products)
-        .where(inArray(products.id, sortedProductIds))
-        .orderBy(asc(products.id))
-        .for('update');
+    // Pre-parse payment specification so idempotent replays can verify payload identity
+    type NormalizedPaymentEntry = {
+      method: 'cash' | 'upi' | 'credit';
+      amount: number;
+      reference: string;
+    };
+
+    const hasExplicitPaymentsArray = Array.isArray(b.payments) && b.payments.length > 0;
+    let parsedExplicitPayments: NormalizedPaymentEntry[] = [];
+    let legacyPaymentMethod: 'cash' | 'upi' | 'credit' | null = null;
+    let legacyPaymentReference = '';
+
+    if (hasExplicitPaymentsArray) {
+      const seenMethods = new Set<string>();
+      for (const rawPay of b.payments) {
+        const rawMethod = rawPay?.paymentMethod ?? rawPay?.method;
+        const method = typeof rawMethod === 'string' ? rawMethod.trim().toLowerCase() : '';
+        const amt = roundMoney(toNum(rawPay?.amount, 0));
+        const ref = typeof rawPay?.reference === 'string' ? rawPay.reference.trim() : '';
+        if (!VALID_PAYMENT_METHODS.has(method)) {
+          throw new HttpError(400, 'Payment method must be cash, upi, or credit');
+        }
+        if (amt < 0) {
+          throw new HttpError(400, 'Payment allocation amount cannot be negative');
+        }
+        if (amt === 0) continue;
+        if (seenMethods.has(method)) {
+          throw new HttpError(
+            400,
+            `Duplicate payment method "${method}" in split payments is not allowed`
+          );
+        }
+        seenMethods.add(method);
+        parsedExplicitPayments.push({
+          method: method as 'cash' | 'upi' | 'credit',
+          amount: amt,
+          reference: ref,
+        });
+      }
+    } else {
+      const rawLegacy =
+        typeof b.paymentMethod === 'string' ? b.paymentMethod.trim().toLowerCase() : '';
+      if (!VALID_PAYMENT_METHODS.has(rawLegacy)) {
+        throw new HttpError(400, 'Payment method must be cash, upi, credit, or split payments');
+      }
+      legacyPaymentMethod = rawLegacy as 'cash' | 'upi' | 'credit';
+      legacyPaymentReference =
+        typeof b.paymentReference === 'string' ? b.paymentReference.trim() : '';
+    }
+
+    async function loadExistingSaleAndVerifyMatch(
+      executor: Pick<typeof db, 'select'>,
+      existingSale: typeof sales.$inferSelect
+    ) {
+      const [dbItems, dbPayments, dbRefunds] = await Promise.all([
+        executor
+          .select()
+          .from(saleItems)
+          .where(eq(saleItems.saleId, existingSale.id))
+          .orderBy(asc(saleItems.productId)),
+        executor
+          .select()
+          .from(salePayments)
+          .where(eq(salePayments.saleId, existingSale.id))
+          .orderBy(asc(salePayments.id)),
+        executor
+          .select()
+          .from(saleRefunds)
+          .where(eq(saleRefunds.saleId, existingSale.id))
+          .orderBy(asc(saleRefunds.id)),
+      ]);
+
+      const sameCustomer = (existingSale.customerId ?? null) === (customerId ?? null);
+      const sameDiscount =
+        Math.abs(toNum(existingSale.discountAmount) - roundMoney(discountAmount)) <= 0.009;
+      const sameNotes = (existingSale.notes ?? '') === notes;
+
+      if (!sameCustomer || !sameDiscount || !sameNotes) {
+        throw new HttpError(
+          409,
+          'Idempotency key has already been used for a different sale payload.'
+        );
+      }
+
+      const sortedDbItems = [...dbItems].sort((a, b) => a.productId - b.productId);
+      if (sortedDbItems.length !== sortedRequestItems.length) {
+        throw new HttpError(
+          409,
+          'Idempotency key has already been used for a different sale payload.'
+        );
+      }
+
+      for (let i = 0; i < sortedDbItems.length; i += 1) {
+        const dbItem = sortedDbItems[i];
+        const reqItem = sortedRequestItems[i];
+        if (
+          dbItem.productId !== reqItem.productId ||
+          Math.abs(toNum(dbItem.quantity) - reqItem.quantity) > 0.0005
+        ) {
+          throw new HttpError(
+            409,
+            'Idempotency key has already been used for a different sale payload.'
+          );
+        }
+        if (reqItem.requestedUnitPrice !== undefined) {
+          if (Math.abs(toNum(dbItem.unitPrice) - roundMoney(reqItem.requestedUnitPrice)) > 0.009) {
+            throw new HttpError(
+              409,
+              'Idempotency key has already been used for a different sale payload.'
+            );
+          }
+          const origPrice =
+            dbItem.originalUnitPrice !== null
+              ? toNum(dbItem.originalUnitPrice)
+              : toNum(dbItem.unitPrice);
+          const wasOverridden = Math.abs(toNum(dbItem.unitPrice) - origPrice) > 0.009;
+          if (wasOverridden && dbItem.overrideReason !== reqItem.overrideReason) {
+            throw new HttpError(
+              409,
+              'Idempotency key has already been used for a different sale payload.'
+            );
+          }
+        } else if (dbItem.isPriceOverridden) {
+          throw new HttpError(
+            409,
+            'Idempotency key has already been used for a different sale payload.'
+          );
+        }
+      }
+
+      const expectedPayments: NormalizedPaymentEntry[] = hasExplicitPaymentsArray
+        ? parsedExplicitPayments.length === 0 && toNum(existingSale.totalAmount) === 0
+          ? [{ method: 'cash', amount: 0, reference: '' }]
+          : [...parsedExplicitPayments]
+        : [
+            {
+              method: legacyPaymentMethod!,
+              amount: roundMoney(toNum(existingSale.totalAmount)),
+              reference: legacyPaymentReference,
+            },
+          ];
+
+      const sortedDbPayments = [...dbPayments].sort((a, b) =>
+        a.paymentMethod.localeCompare(b.paymentMethod)
+      );
+      const sortedExpectedPayments = [...expectedPayments].sort((a, b) =>
+        a.method.localeCompare(b.method)
+      );
+
+      if (sortedDbPayments.length !== sortedExpectedPayments.length) {
+        throw new HttpError(
+          409,
+          'Idempotency key has already been used for a different sale payload.'
+        );
+      }
+
+      for (let i = 0; i < sortedDbPayments.length; i += 1) {
+        const dbPay = sortedDbPayments[i];
+        const expPay = sortedExpectedPayments[i];
+        if (
+          dbPay.paymentMethod !== expPay.method ||
+          Math.abs(toNum(dbPay.amount) - expPay.amount) > 0.01 ||
+          (dbPay.reference ?? '') !== expPay.reference
+        ) {
+          throw new HttpError(
+            409,
+            'Idempotency key has already been used for a different sale payload.'
+          );
+        }
+      }
+
+      let customerRow: typeof customers.$inferSelect | null = null;
+      if (existingSale.customerId) {
+        const custRows = await executor
+          .select()
+          .from(customers)
+          .where(eq(customers.id, existingSale.customerId))
+          .limit(1);
+        customerRow = custRows[0] ?? null;
+      }
+
+      const refundIds = dbRefunds.map((r) => r.id);
+      const refundItemRows =
+        refundIds.length > 0
+          ? await executor
+              .select()
+              .from(saleRefundItems)
+              .where(inArray(saleRefundItems.refundId, refundIds))
+          : [];
+      const refundItemsMap = new Map<number, Array<Record<string, unknown>>>();
+      for (const ri of refundItemRows) {
+        const arr = refundItemsMap.get(ri.refundId) ?? [];
+        arr.push({ ...ri, quantity: toNum(ri.quantity) });
+        refundItemsMap.set(ri.refundId, arr);
+      }
+      const refundedAmount = roundMoney(dbRefunds.reduce((acc, r) => acc + toNum(r.amount), 0));
+
+      return {
+        existing: true as const,
+        payload: {
+          sale: {
+            ...existingSale,
+            subtotal: toNum(existingSale.subtotal),
+            discountAmount: toNum(existingSale.discountAmount),
+            totalAmount: toNum(existingSale.totalAmount),
+            amountPaid: toNum(existingSale.amountPaid),
+            refundedAmount,
+            customerName: customerRow?.fullName ?? 'Walk-in Customer',
+            customerMobile: customerRow?.mobile ?? '',
+          },
+          items: dbItems.map((i) => ({
+            ...i,
+            name: i.productNameSnapshot,
+            unit: i.unitSnapshot,
+            quantity: toNum(i.quantity),
+            unitPrice: toNum(i.unitPrice),
+            originalUnitPrice:
+              i.originalUnitPrice !== null ? toNum(i.originalUnitPrice) : toNum(i.unitPrice),
+            purchasePrice: toNum(i.purchasePriceAtSale),
+            lineTotal: toNum(i.lineTotal),
+          })),
+          payments: dbPayments.map((p) => ({ ...p, amount: toNum(p.amount) })),
+          refunds: dbRefunds.map((r) => ({
+            ...r,
+            amount: toNum(r.amount),
+            items: refundItemsMap.get(r.id) ?? [],
+          })),
+        },
+      };
+    }
+
+    let result:
+      | { existing: true; payload: Record<string, unknown> }
+      | { existing: false; payload: Record<string, unknown> };
+
+    try {
+      result = await db.transaction(async (tx) => {
+        // Check idempotency key BEFORE locking/checking stock so retries after full stock depletion succeed idempotently
+        if (idempotencyKey) {
+          const existingRows = await tx
+            .select()
+            .from(sales)
+            .where(eq(sales.idempotencyKey, idempotencyKey))
+            .limit(1);
+          if (existingRows.length > 0) {
+            return loadExistingSaleAndVerifyMatch(tx, existingRows[0]);
+          }
+        }
+
+        // Lock product rows deterministically to prevent concurrent overselling & deadlocks
+        const lockedProducts = await tx
+          .select()
+          .from(products)
+          .where(inArray(products.id, sortedProductIds))
+          .orderBy(asc(products.id))
+          .for('update');
 
       const productMap = new Map(lockedProducts.map((p) => [p.id, p]));
       for (const pid of sortedProductIds) {
@@ -416,51 +681,20 @@ router.post('/', requireAuth, requirePermission('canBill'), async (req: AuthRequ
 
       const totalAmount = roundMoney(Math.max(0, subtotal - discountAmount));
 
-      // 2. Parse & validate split or single payments against server-recalculated totalAmount
-      let normalizedPayments: Array<{ method: 'cash' | 'upi' | 'credit'; amount: number; reference: string }> =
-        [];
+      // 2. Finalize split or single payments against server-recalculated totalAmount
+      let normalizedPayments: NormalizedPaymentEntry[] = [];
 
-      if (Array.isArray(b.payments) && b.payments.length > 0) {
-        const seenMethods = new Set<string>();
-        for (const rawPay of b.payments) {
-          const rawMethod = rawPay?.paymentMethod ?? rawPay?.method;
-          const method = typeof rawMethod === 'string' ? rawMethod.trim().toLowerCase() : '';
-          const amt = roundMoney(toNum(rawPay?.amount, 0));
-          const ref = typeof rawPay?.reference === 'string' ? rawPay.reference.trim() : '';
-          if (!VALID_PAYMENT_METHODS.has(method)) {
-            throw new HttpError(400, 'Payment method must be cash, upi, or credit');
-          }
-          if (amt < 0) {
-            throw new HttpError(400, 'Payment allocation amount cannot be negative');
-          }
-          if (amt === 0) continue;
-          if (seenMethods.has(method)) {
-            throw new HttpError(
-              400,
-              `Duplicate payment method "${method}" in split payments is not allowed`
-            );
-          }
-          seenMethods.add(method);
-          normalizedPayments.push({
-            method: method as 'cash' | 'upi' | 'credit',
-            amount: amt,
-            reference: ref,
-          });
-        }
+      if (hasExplicitPaymentsArray) {
+        normalizedPayments = [...parsedExplicitPayments];
         if (normalizedPayments.length === 0 && totalAmount === 0) {
           normalizedPayments = [{ method: 'cash', amount: 0, reference: '' }];
         }
       } else {
-        const legacyMethod =
-          typeof b.paymentMethod === 'string' ? b.paymentMethod.trim().toLowerCase() : '';
-        if (!VALID_PAYMENT_METHODS.has(legacyMethod)) {
-          throw new HttpError(400, 'Payment method must be cash, upi, credit, or split payments');
-        }
         normalizedPayments = [
           {
-            method: legacyMethod as 'cash' | 'upi' | 'credit',
+            method: legacyPaymentMethod!,
             amount: totalAmount,
-            reference: typeof b.paymentReference === 'string' ? b.paymentReference.trim() : '',
+            reference: legacyPaymentReference,
           },
         ];
       }
@@ -514,6 +748,7 @@ router.post('/', requireAuth, requirePermission('canBill'), async (req: AuthRequ
         .insert(sales)
         .values({
           invoiceNumber,
+          idempotencyKey,
           customerId,
           subtotal: toMoneyStr(subtotal),
           discountAmount: toMoneyStr(discountAmount),
@@ -657,24 +892,49 @@ router.post('/', requireAuth, requirePermission('canBill'), async (req: AuthRequ
         });
       }
 
-      return {
-        sale: {
-          ...saleRow,
-          subtotal: toNum(saleRow.subtotal),
-          discountAmount: toNum(saleRow.discountAmount),
-          totalAmount: toNum(saleRow.totalAmount),
-          amountPaid: toNum(saleRow.amountPaid),
-          refundedAmount: 0,
-          customerName: lockedCustomer?.fullName ?? 'Walk-in Customer',
-          customerMobile: lockedCustomer?.mobile ?? '',
-        },
-        items: preparedItems,
-        payments: insertedPayments.map((p) => ({ ...p, amount: toNum(p.amount) })),
-        refunds: [],
-      };
-    });
+        return {
+          existing: false as const,
+          payload: {
+            sale: {
+              ...saleRow,
+              subtotal: toNum(saleRow.subtotal),
+              discountAmount: toNum(saleRow.discountAmount),
+              totalAmount: toNum(saleRow.totalAmount),
+              amountPaid: toNum(saleRow.amountPaid),
+              refundedAmount: 0,
+              customerName: lockedCustomer?.fullName ?? 'Walk-in Customer',
+              customerMobile: lockedCustomer?.mobile ?? '',
+            },
+            items: preparedItems,
+            payments: insertedPayments.map((p) => ({ ...p, amount: toNum(p.amount) })),
+            refunds: [],
+          },
+        };
+      });
+    } catch (txError) {
+      const pgErr = getPgErrorInfo(txError);
+      if (
+        idempotencyKey &&
+        pgErr.code === '23505' &&
+        (pgErr.constraint === 'sales_idempotency_key_unique_idx' ||
+          pgErr.message?.includes('sales_idempotency_key_unique_idx') ||
+          pgErr.detail?.includes('idempotency_key'))
+      ) {
+        const committedRows = await db
+          .select()
+          .from(sales)
+          .where(eq(sales.idempotencyKey, idempotencyKey))
+          .limit(1);
+        if (committedRows.length > 0) {
+          const replay = await loadExistingSaleAndVerifyMatch(db, committedRows[0]);
+          res.status(200).json(replay.payload);
+          return;
+        }
+      }
+      throw txError;
+    }
 
-    res.status(201).json(created);
+    res.status(result.existing ? 200 : 201).json(result.payload);
   } catch (error) {
     handleRouteError(res, 'Failed to record sale', error);
   }
@@ -717,6 +977,20 @@ router.post(
           throw new HttpError(
             400,
             'This bill already has refund records and cannot be voided. Record any remaining refund via the refund action.'
+          );
+        }
+
+        const saleIstDate = toIstDateStr(sale.saleDate);
+        const closedDayRows = await tx
+          .select({ id: dailyCashClosings.id })
+          .from(dailyCashClosings)
+          .where(eq(dailyCashClosings.closingDate, saleIstDate))
+          .for('update')
+          .limit(1);
+        if (closedDayRows.length > 0) {
+          throw new HttpError(
+            409,
+            `Cannot void bill ${sale.invoiceNumber}: the daily cash register for ${saleIstDate} is already closed. Use a dated refund or ledger adjustment instead of voiding closed history.`
           );
         }
 
@@ -795,6 +1069,18 @@ router.post(
             .for('update')
             .limit(1);
 
+          if (custRows.length === 0) {
+            throw new HttpError(404, 'Linked customer account not found');
+          }
+
+          const currentOutstanding = roundMoney(toNum(custRows[0].outstandingBalance));
+          if (creditToReverse > currentOutstanding + 0.01) {
+            throw new HttpError(
+              400,
+              `Cannot void credit bill ${sale.invoiceNumber}: ₹${creditToReverse.toFixed(2)} was billed on Udhaar, but only ₹${currentOutstanding.toFixed(2)} remains due because the customer has already paid part or all of the balance. Existing payments are preserved and require a refund/credit-note workflow rather than voiding.`
+            );
+          }
+
           await tx.insert(creditTransactions).values({
             customerId: sale.customerId,
             transactionType: 'adjustment',
@@ -805,40 +1091,16 @@ router.post(
             createdByUserId: req.dbUser!.id,
           });
 
-          if (custRows.length > 0) {
-            const custTxs = await tx
-              .select()
-              .from(creditTransactions)
-              .where(eq(creditTransactions.customerId, sale.customerId))
-              .orderBy(asc(creditTransactions.id));
-
-            let totalCredit = 0;
-            let totalPaid = 0;
-            for (const t of custTxs) {
-              const a = toNum(t.amount);
-              if (
-                t.transactionType === 'credit_sale' ||
-                t.transactionType === 'cash_loan' ||
-                t.transactionType === 'adjustment'
-              ) {
-                totalCredit += a;
-              } else if (
-                t.transactionType === 'payment_partial' ||
-                t.transactionType === 'payment_full'
-              ) {
-                totalPaid += a;
-              }
+          try {
+            await recalculateCustomerBalances(tx, sale.customerId);
+          } catch (err) {
+            if (err instanceof HttpError && err.status === 400) {
+              throw new HttpError(
+                400,
+                `Cannot void credit bill ${sale.invoiceNumber}: reversing ₹${creditToReverse.toFixed(2)} credit would make customer balance negative because payments have already been applied. Existing payment records cannot be erased by voiding.`
+              );
             }
-            const outstanding = toNum(custRows[0].openingBalance) + totalCredit - totalPaid;
-            await tx
-              .update(customers)
-              .set({
-                totalCredit: toMoneyStr(totalCredit),
-                totalPaid: toMoneyStr(totalPaid),
-                outstandingBalance: toMoneyStr(outstanding),
-                updatedAt: new Date(),
-              })
-              .where(eq(customers.id, sale.customerId));
+            throw err;
           }
         }
 

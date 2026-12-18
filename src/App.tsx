@@ -28,7 +28,19 @@ import {
   logOut,
   refreshIdToken,
 } from './lib/firebase.ts';
-import type { NavSection, PermissionKey, ShopSettings, ShopUser } from './types/shop.ts';
+import type {
+  NavSection,
+  ScheduledBackupAlert,
+  ShopSettings,
+  ShopUser,
+} from './types/shop.ts';
+import {
+  NAV_ROUTE_RULES,
+  canAccessNavItem,
+  canAccessSection,
+  hasUserPermission,
+} from './utils/rbac.ts';
+import { RoutePermissionGuard } from './components/RoutePermissionGuard.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { InventoryPage } from './pages/InventoryPage.tsx';
@@ -41,83 +53,30 @@ import { PurchasesPage } from './pages/PurchasesPage.tsx';
 import { SuppliersPage } from './pages/SuppliersPage.tsx';
 import { ExpensesPage } from './pages/ExpensesPage.tsx';
 import { ReportsPage } from './pages/ReportsPage.tsx';
+import { ScheduledBackupWarningBanner } from './components/ScheduledBackupWarningBanner.tsx';
 import { SettingsPage } from './pages/SettingsPage.tsx';
 
-const NAV_ITEMS: Array<{
-  id: NavSection;
-  label: string;
-  icon: typeof LayoutDashboard;
-  requiredPerm?: PermissionKey;
-  requiredAnyPerms?: PermissionKey[];
-}> = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'inventory', label: 'Inventory', icon: Boxes, requiredPerm: 'canManageInventory' },
-  {
-    id: 'products',
-    label: 'Products',
-    icon: Package,
-    requiredAnyPerms: ['canManageInventory', 'canBill'],
-  },
-  { id: 'sales', label: 'Sales & Billing', icon: ShoppingCart, requiredPerm: 'canBill' },
-  {
-    id: 'customers',
-    label: 'Customers',
-    icon: Users,
-    requiredAnyPerms: ['canViewCustomers', 'canManageCustomers'],
-  },
-  {
-    id: 'udhaar',
-    label: 'Udhaar / Credit Ledger',
-    icon: BookOpen,
-    requiredAnyPerms: ['canViewCustomers', 'canManageCustomers'],
-  },
-  {
-    id: 'reminders',
-    label: 'Payment Reminders',
-    icon: Bell,
-    requiredAnyPerms: ['canViewCustomers', 'canManageCustomers'],
-  },
-  {
-    id: 'purchases',
-    label: 'Purchases',
-    icon: Truck,
-    requiredAnyPerms: ['canViewPurchases', 'canManagePurchases'],
-  },
-  {
-    id: 'suppliers',
-    label: 'Suppliers',
-    icon: Building2,
-    requiredAnyPerms: ['canViewPurchases', 'canManagePurchases'],
-  },
-  {
-    id: 'expenses',
-    label: 'Expenses',
-    icon: Receipt,
-    requiredAnyPerms: ['canViewExpenses', 'canManageExpenses'],
-  },
-  { id: 'reports', label: 'Reports', icon: BarChart3, requiredPerm: 'canViewReports' },
-  { id: 'settings', label: 'Settings', icon: Settings },
-];
+export { canAccessNavItem, canAccessSection, hasUserPermission };
 
-export function hasUserPermission(user: ShopUser | null, perm?: PermissionKey): boolean {
-  if (!user) return false;
-  if (!perm) return true;
-  if (user.role === 'admin') return true;
-  return user.permissions?.[perm] === true;
-}
+const NAV_ICONS: Record<NavSection, typeof LayoutDashboard> = {
+  dashboard: LayoutDashboard,
+  inventory: Boxes,
+  products: Package,
+  sales: ShoppingCart,
+  customers: Users,
+  udhaar: BookOpen,
+  reminders: Bell,
+  purchases: Truck,
+  suppliers: Building2,
+  expenses: Receipt,
+  reports: BarChart3,
+  settings: Settings,
+};
 
-export function canAccessNavItem(
-  user: ShopUser | null,
-  item: { requiredPerm?: PermissionKey; requiredAnyPerms?: PermissionKey[] }
-): boolean {
-  if (!user) return false;
-  if (user.role === 'admin') return true;
-  if (item.requiredPerm) return user.permissions?.[item.requiredPerm] === true;
-  if (item.requiredAnyPerms && item.requiredAnyPerms.length > 0) {
-    return item.requiredAnyPerms.some((p) => user.permissions?.[p] === true);
-  }
-  return true;
-}
+const NAV_ITEMS = NAV_ROUTE_RULES.map((rule) => ({
+  ...rule,
+  icon: NAV_ICONS[rule.id],
+}));
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -139,6 +98,25 @@ export default function App() {
   const [section, setSection] = useState<NavSection>('dashboard');
   const [ledgerCustomerId, setLedgerCustomerId] = useState<number | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [scheduledBackupAlert, setScheduledBackupAlert] = useState<ScheduledBackupAlert | null>(
+    null
+  );
+  const [retryingScheduledBackup, setRetryingScheduledBackup] = useState(false);
+
+  const refreshAdminBackupAlert = useCallback(async (role?: string) => {
+    if (role !== 'admin') {
+      setScheduledBackupAlert(null);
+      return;
+    }
+    try {
+      const res = await authFetch('/api/health/db');
+      if (!res.ok) return;
+      const json = await res.json().catch(() => ({}));
+      setScheduledBackupAlert(json.scheduledBackupAlert ?? null);
+    } catch {
+      // Ignore transient network errors for background health indicator
+    }
+  }, []);
 
   const loadProfile = useCallback(async (opts?: { forceTokenRefresh?: boolean; resetNav?: boolean }) => {
     const seq = ++syncSeqRef.current;
@@ -199,6 +177,21 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    void refreshAdminBackupAlert(dbUser?.role);
+  }, [dbUser?.role, refreshAdminBackupAlert]);
+
+  async function handleRetryBackupFromBanner() {
+    if (dbUser?.role !== 'admin') return;
+    setRetryingScheduledBackup(true);
+    try {
+      await authFetch('/api/backups/run', { method: 'POST' });
+    } finally {
+      await refreshAdminBackupAlert('admin');
+      setRetryingScheduledBackup(false);
+    }
+  }
+
+  useEffect(() => {
     if (!isFirebaseConfigured || !auth) {
       setAuthError(firebaseConfigError);
       setAuthCode('FIREBASE_CONFIG_ERROR');
@@ -254,6 +247,9 @@ export default function App() {
   }
 
   function navigateTo(next: NavSection, customerId?: number) {
+    if (dbUser && !canAccessSection(dbUser, next)) {
+      return;
+    }
     if (customerId !== undefined) {
       setLedgerCustomerId(customerId);
     }
@@ -433,7 +429,7 @@ export default function App() {
   }
 
   const visibleNavItems = NAV_ITEMS.filter((item) => canAccessNavItem(dbUser, item));
-  const activeNav = visibleNavItems.find((n) => n.id === section) ?? visibleNavItems[0];
+  const activeNav = visibleNavItems.find((n) => n.id === section);
   const canBill = hasUserPermission(dbUser, 'canBill');
 
   return (
@@ -557,7 +553,9 @@ export default function App() {
             <div className="text-sm font-medium text-slate-500 truncate">
               <span>{shopSettings?.shopName || 'Coco Smart Store'}</span>
               <span className="mx-2 text-slate-300">/</span>
-              <span className="text-slate-900 font-semibold">{activeNav?.label}</span>
+              <span className="text-slate-900 font-semibold">
+                {activeNav?.label ?? 'Permission Denied'}
+              </span>
             </div>
           </div>
 
@@ -576,32 +574,57 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {section === 'dashboard' && (
-            <DashboardPage onNavigate={navigateTo} userRole={dbUser.role} />
+          {dbUser.role === 'admin' && section !== 'settings' && scheduledBackupAlert?.hasActiveFailure && (
+            <div className="mb-4 no-print">
+              <ScheduledBackupWarningBanner
+                alert={scheduledBackupAlert}
+                isAdmin={dbUser.role === 'admin'}
+                runningBackup={retryingScheduledBackup}
+                onOpenSettings={() => navigateTo('settings')}
+                onRetryBackup={() => void handleRetryBackupFromBanner()}
+              />
+            </div>
           )}
-          {section === 'inventory' && <InventoryPage />}
-          {section === 'products' && <ProductsPage userRole={dbUser.role} />}
-          {section === 'sales' && (
-            <SalesPosPage shopSettings={shopSettings} currentUser={dbUser} />
-          )}
-          {section === 'customers' && (
-            <CustomersPage onOpenLedger={(cid) => navigateTo('udhaar', cid)} />
-          )}
-          {section === 'udhaar' && (
-            <UdhaarLedgerPage
-              initialCustomerId={ledgerCustomerId}
-              shopSettings={shopSettings}
-              currentUser={dbUser}
-            />
-          )}
-          {section === 'reminders' && <RemindersPage userRole={dbUser.role} />}
-          {section === 'purchases' && <PurchasesPage />}
-          {section === 'suppliers' && <SuppliersPage />}
-          {section === 'expenses' && <ExpensesPage userRole={dbUser.role} />}
-          {section === 'reports' && <ReportsPage />}
-          {section === 'settings' && (
-            <SettingsPage currentUser={dbUser} onSettingsUpdated={setShopSettings} />
-          )}
+          <RoutePermissionGuard
+            user={dbUser}
+            section={section}
+            onReturnToDashboard={() => navigateTo('dashboard')}
+          >
+            {section === 'dashboard' && (
+              <DashboardPage
+                onNavigate={navigateTo}
+                userRole={dbUser.role}
+                currentUser={dbUser}
+              />
+            )}
+            {section === 'inventory' && <InventoryPage />}
+            {section === 'products' && <ProductsPage userRole={dbUser.role} />}
+            {section === 'sales' && (
+              <SalesPosPage shopSettings={shopSettings} currentUser={dbUser} />
+            )}
+            {section === 'customers' && (
+              <CustomersPage onOpenLedger={(cid) => navigateTo('udhaar', cid)} />
+            )}
+            {section === 'udhaar' && (
+              <UdhaarLedgerPage
+                initialCustomerId={ledgerCustomerId}
+                shopSettings={shopSettings}
+                currentUser={dbUser}
+              />
+            )}
+            {section === 'reminders' && <RemindersPage userRole={dbUser.role} />}
+            {section === 'purchases' && <PurchasesPage />}
+            {section === 'suppliers' && <SuppliersPage />}
+            {section === 'expenses' && <ExpensesPage userRole={dbUser.role} />}
+            {section === 'reports' && <ReportsPage />}
+            {section === 'settings' && (
+              <SettingsPage
+                currentUser={dbUser}
+                onSettingsUpdated={setShopSettings}
+                onBackupAlertChanged={setScheduledBackupAlert}
+              />
+            )}
+          </RoutePermissionGuard>
         </main>
       </div>
     </div>

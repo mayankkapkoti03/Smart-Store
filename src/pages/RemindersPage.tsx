@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { MessageCircle, CheckCircle2, Calendar } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import { buildWhatsAppUrl, formatDateTime, formatINR } from '../utils/format.ts';
+import { buildWhatsAppUrl, formatDateTime, formatINR, todayWeekdayIst } from '../utils/format.ts';
 
 interface DueCustomer {
   id: number;
@@ -80,7 +80,7 @@ export function RemindersPage({ userRole }: { userRole: string }) {
     }
   }
 
-  const todayWeekday = new Date().toLocaleDateString('en-US', { weekday: 'long' });
+  const todayWeekday = todayWeekdayIst();
 
   return (
     <div className="space-y-6">

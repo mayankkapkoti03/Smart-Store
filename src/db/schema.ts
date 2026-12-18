@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
   integer,
@@ -7,6 +7,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -46,28 +47,36 @@ export const suppliers = pgTable('suppliers', {
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
 
-export const products = pgTable('products', {
-  id: serial('id').primaryKey(),
-  name: text('name').notNull(),
-  imageUrl: text('image_url').notNull().default(''),
-  category: text('category').notNull().default('General'),
-  skuBarcode: text('sku_barcode').notNull().default(''),
-  purchasePrice: numeric('purchase_price', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  sellingPrice: numeric('selling_price', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  stockQuantity: numeric('stock_quantity', { precision: 12, scale: 3 }).notNull().default('0'),
-  unit: text('unit').notNull().default('piece'),
-  minStockThreshold: numeric('min_stock_threshold', { precision: 12, scale: 3 })
-    .notNull()
-    .default('5'),
-  recommendedReorderQty: numeric('recommended_reorder_qty', { precision: 12, scale: 3 })
-    .notNull()
-    .default('20'),
-  supplierId: integer('supplier_id').references(() => suppliers.id, { onDelete: 'set null' }),
-  expiryDate: text('expiry_date'),
-  isActive: boolean('is_active').notNull().default(true),
-  createdAt: timestamp('created_at').notNull().defaultNow(),
-  updatedAt: timestamp('updated_at').notNull().defaultNow(),
-});
+export const products = pgTable(
+  'products',
+  {
+    id: serial('id').primaryKey(),
+    name: text('name').notNull(),
+    imageUrl: text('image_url').notNull().default(''),
+    category: text('category').notNull().default('General'),
+    skuBarcode: text('sku_barcode').notNull().default(''),
+    purchasePrice: numeric('purchase_price', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    sellingPrice: numeric('selling_price', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    stockQuantity: numeric('stock_quantity', { precision: 12, scale: 3 }).notNull().default('0'),
+    unit: text('unit').notNull().default('piece'),
+    minStockThreshold: numeric('min_stock_threshold', { precision: 12, scale: 3 })
+      .notNull()
+      .default('5'),
+    recommendedReorderQty: numeric('recommended_reorder_qty', { precision: 12, scale: 3 })
+      .notNull()
+      .default('20'),
+    supplierId: integer('supplier_id').references(() => suppliers.id, { onDelete: 'set null' }),
+    expiryDate: text('expiry_date'),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('products_active_sku_barcode_unique_idx')
+      .on(sql`LOWER(TRIM(${table.skuBarcode}))`)
+      .where(sql`${table.isActive} = true AND TRIM(${table.skuBarcode}) <> ''`),
+  ]
+);
 
 export const stockMovements = pgTable('stock_movements', {
   id: serial('id').primaryKey(),
@@ -135,22 +144,31 @@ export const paymentReminders = pgTable('payment_reminders', {
   sentByUserId: integer('sent_by_user_id').references(() => users.id),
 });
 
-export const sales = pgTable('sales', {
-  id: serial('id').primaryKey(),
-  invoiceNumber: text('invoice_number').notNull().unique(),
-  customerId: integer('customer_id').references(() => customers.id),
-  subtotal: numeric('subtotal', { precision: 12, scale: 2 }).notNull(),
-  discountAmount: numeric('discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).notNull(),
-  paymentMethod: text('payment_method').notNull(),
-  amountPaid: numeric('amount_paid', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  status: text('status').notNull().default('completed'),
-  notes: text('notes').notNull().default(''),
-  saleDate: timestamp('sale_date').notNull().defaultNow(),
-  createdByUserId: integer('created_by_user_id').references(() => users.id),
-  cancelledAt: timestamp('cancelled_at'),
-  cancelReason: text('cancel_reason').notNull().default(''),
-});
+export const sales = pgTable(
+  'sales',
+  {
+    id: serial('id').primaryKey(),
+    invoiceNumber: text('invoice_number').notNull().unique(),
+    idempotencyKey: text('idempotency_key'),
+    customerId: integer('customer_id').references(() => customers.id),
+    subtotal: numeric('subtotal', { precision: 12, scale: 2 }).notNull(),
+    discountAmount: numeric('discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).notNull(),
+    paymentMethod: text('payment_method').notNull(),
+    amountPaid: numeric('amount_paid', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    status: text('status').notNull().default('completed'),
+    notes: text('notes').notNull().default(''),
+    saleDate: timestamp('sale_date').notNull().defaultNow(),
+    createdByUserId: integer('created_by_user_id').references(() => users.id),
+    cancelledAt: timestamp('cancelled_at'),
+    cancelReason: text('cancel_reason').notNull().default(''),
+  },
+  (table) => [
+    uniqueIndex('sales_idempotency_key_unique_idx')
+      .on(table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL AND ${table.idempotencyKey} <> ''`),
+  ]
+);
 
 export const saleItems = pgTable('sale_items', {
   id: serial('id').primaryKey(),
@@ -314,6 +332,7 @@ export const backupLogs = pgTable('backup_logs', {
   rowCounts: text('row_counts').notNull().default('{}'),
   retentionDays: integer('retention_days').notNull().default(30),
   errorMessage: text('error_message').notNull().default(''),
+  deletionState: text('deletion_state').notNull().default(''),
   triggeredByUserId: integer('triggered_by_user_id').references(() => users.id),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });

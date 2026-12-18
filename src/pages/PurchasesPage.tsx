@@ -10,6 +10,49 @@ interface PurchaseDraftLine {
   purchasePrice: number;
 }
 
+export async function fetchPurchasesWorkspaceData(
+  fetcher: (input: string, init?: RequestInit) => Promise<Response>
+): Promise<{ purchases: Purchase[]; suppliers: Supplier[]; products: Product[] }> {
+  const [purRes, supRes, prodRes] = await Promise.all([
+    fetcher('/api/purchases'),
+    fetcher('/api/suppliers'),
+    fetcher('/api/products'),
+  ]);
+  const [pj, sj, prj] = await Promise.all([
+    purRes.json().catch(() => ({})),
+    supRes.json().catch(() => ({})),
+    prodRes.json().catch(() => ({})),
+  ]);
+
+  if (!purRes.ok) {
+    throw new Error(
+      typeof pj?.error === 'string' && pj.error
+        ? pj.error
+        : `Failed to load stock purchases (${purRes.status})`
+    );
+  }
+  if (!supRes.ok) {
+    throw new Error(
+      typeof sj?.error === 'string' && sj.error
+        ? sj.error
+        : `Failed to load suppliers (${supRes.status})`
+    );
+  }
+  if (!prodRes.ok && prodRes.status !== 403) {
+    throw new Error(
+      typeof prj?.error === 'string' && prj.error
+        ? prj.error
+        : `Failed to load products (${prodRes.status})`
+    );
+  }
+
+  return {
+    purchases: pj.purchases ?? [],
+    suppliers: sj.suppliers ?? [],
+    products: prodRes.ok ? (prj.products ?? []) : [],
+  };
+}
+
 export function PurchasesPage() {
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
@@ -30,6 +73,9 @@ export function PurchasesPage() {
   const [saving, setSaving] = useState(false);
 
   const [payTarget, setPayTarget] = useState<Purchase | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<Purchase | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [payAmount, setPayAmount] = useState('');
   const [payMethod, setPayMethod] = useState<'cash' | 'upi' | 'bank_transfer' | 'cheque'>('cash');
   const [payReference, setPayReference] = useState('');
@@ -38,25 +84,15 @@ export function PurchasesPage() {
   async function loadData() {
     setLoading(true);
     setError('');
+    setLoadFailed(false);
     try {
-      const [purRes, supRes, prodRes] = await Promise.all([
-        authFetch('/api/purchases'),
-        authFetch('/api/suppliers'),
-        authFetch('/api/products'),
-      ]);
-      if (purRes.ok) {
-        const pj = await purRes.json();
-        setPurchases(pj.purchases ?? []);
-      }
-      if (supRes.ok) {
-        const sj = await supRes.json();
-        setSuppliers(sj.suppliers ?? []);
-      }
-      if (prodRes.ok) {
-        const prj = await prodRes.json();
-        setProducts(prj.products ?? []);
-      }
+      const data = await fetchPurchasesWorkspaceData(authFetch);
+      setPurchases(data.purchases);
+      setSuppliers(data.suppliers);
+      setProducts(data.products);
     } catch (err) {
+      setPurchases([]);
+      setLoadFailed(true);
       setError(err instanceof Error ? err.message : 'Failed to load purchases');
     } finally {
       setLoading(false);
@@ -100,13 +136,15 @@ export function PurchasesPage() {
         body: JSON.stringify({
           supplierId: Number(supplierId),
           items: lines,
-          paymentStatus,
+          paymentStatus: purchaseStatus === 'draft' ? 'unpaid' : paymentStatus,
           amountPaid:
-            paymentStatus === 'paid'
-              ? totalBill
-              : paymentStatus === 'unpaid'
-                ? 0
-                : Number(amountPaid || 0),
+            purchaseStatus === 'draft'
+              ? 0
+              : paymentStatus === 'paid'
+                ? totalBill
+                : paymentStatus === 'unpaid'
+                  ? 0
+                  : Number(amountPaid || 0),
           paymentMethod,
           paymentReference,
           paymentDate,
@@ -126,13 +164,18 @@ export function PurchasesPage() {
   }
 
   async function handleConfirmPurchase(id: number) {
+    setConfirming(true);
+    setError('');
     try {
       const res = await authFetch(`/api/purchases/${id}/confirm`, { method: 'POST' });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(json.error || 'Failed to confirm purchase');
+      setConfirmTarget(null);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to confirm purchase');
+    } finally {
+      setConfirming(false);
     }
   }
 
@@ -183,112 +226,28 @@ export function PurchasesPage() {
         </button>
       </div>
 
-      {error && (
+      {error && !loadFailed && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
         </div>
       )}
 
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        {loading ? (
-          <div className="p-8 text-center text-sm text-slate-500">Loading purchases...</div>
-        ) : purchases.length === 0 ? (
-          <div className="p-10 text-center">
-            <p className="text-sm text-slate-600">No stock purchases recorded yet.</p>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-left text-xs font-medium text-slate-500">
-                <tr>
-                  <th className="py-3 px-4">PO #</th>
-                  <th className="py-3 px-4">Date</th>
-                  <th className="py-3 px-4">Supplier</th>
-                  <th className="py-3 px-4">Items</th>
-                  <th className="py-3 px-4 text-right">Total Bill</th>
-                  <th className="py-3 px-4 text-right">Paid</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {purchases.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50">
-                    <td className="py-3 px-4 font-mono-num font-medium text-slate-900">
-                      {p.purchaseNumber}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-slate-500 whitespace-nowrap">
-                      {formatDateTime(p.purchaseDate)}
-                    </td>
-                    <td className="py-3 px-4 font-medium text-slate-800">{p.supplierName}</td>
-                    <td className="py-3 px-4 text-xs text-slate-600">
-                      {p.items
-                        .map((i) => `${i.productNameSnapshot} (${formatQty(i.quantity)})`)
-                        .join(', ')}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-num font-semibold text-slate-900">
-                      {formatINR(p.totalAmount)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono-num text-emerald-700">
-                      <div>{formatINR(p.amountPaid)}</div>
-                      {p.payments && p.payments.length > 0 && (
-                        <div className="text-[11px] text-slate-400">
-                          {p.payments
-                            .slice(0, 2)
-                            .map((pay) => `${pay.paymentMethod.toUpperCase()} ${formatDate(pay.paymentDate)}`)
-                            .join(', ')}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-xs">
-                      <span
-                        className={`font-semibold capitalize ${
-                          p.paymentStatus === 'paid'
-                            ? 'text-emerald-700'
-                            : p.paymentStatus === 'partial'
-                              ? 'text-amber-700'
-                              : 'text-rose-700'
-                        }`}
-                      >
-                        {p.paymentStatus}
-                      </span>
-                      <span className="text-slate-400"> · {p.status}</span>
-                    </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
-                      {p.status === 'draft' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleConfirmPurchase(p.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-emerald-700 text-white rounded cursor-pointer"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          <span>Confirm Stock</span>
-                        </button>
-                      )}
-                      {p.balanceDue > 0.01 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPayTarget(p);
-                            setPayAmount(String(p.balanceDue));
-                            setPayMethod('cash');
-                            setPayReference('');
-                            setPayDate(todayDateInput());
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-slate-200 rounded hover:bg-slate-100 cursor-pointer"
-                        >
-                          <IndianRupee className="h-3.5 w-3.5" />
-                          <span>Pay Due</span>
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+      <PurchasesTablePanel
+        loading={loading}
+        loadFailed={loadFailed}
+        error={error}
+        purchases={purchases}
+        onRetry={() => void loadData()}
+        onConfirmPrompt={(p) => setConfirmTarget(p)}
+        onPayPrompt={(p) => {
+          setPayTarget(p);
+          setPayAmount(String(p.balanceDue));
+          setPayMethod('cash');
+          setPayReference('');
+          setPayDate(todayDateInput());
+        }}
+      />
+
 
       {/* New Purchase Modal */}
       {showNew && (
@@ -322,7 +281,14 @@ export function PurchasesPage() {
                   </label>
                   <select
                     value={purchaseStatus}
-                    onChange={(e) => setPurchaseStatus(e.target.value as 'confirmed' | 'draft')}
+                    onChange={(e) => {
+                      const next = e.target.value as 'confirmed' | 'draft';
+                      setPurchaseStatus(next);
+                      if (next === 'draft') {
+                        setPaymentStatus('unpaid');
+                        setAmountPaid('');
+                      }
+                    }}
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                   >
                     <option value="confirmed">Confirmed (Increase Stock Now)</option>
@@ -427,19 +393,25 @@ export function PurchasesPage() {
                     Payment Status
                   </label>
                   <select
-                    value={paymentStatus}
+                    value={purchaseStatus === 'draft' ? 'unpaid' : paymentStatus}
+                    disabled={purchaseStatus === 'draft'}
                     onChange={(e) =>
                       setPaymentStatus(e.target.value as 'paid' | 'partial' | 'unpaid')
                     }
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white disabled:bg-slate-50 disabled:text-slate-500"
                   >
                     <option value="paid">Paid in Full</option>
                     <option value="partial">Partially Paid</option>
                     <option value="unpaid">Unpaid (Credit)</option>
                   </select>
+                  {purchaseStatus === 'draft' && (
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Draft POs stay unpaid until stock is confirmed.
+                    </p>
+                  )}
                 </div>
 
-                {paymentStatus === 'partial' && (
+                {purchaseStatus !== 'draft' && paymentStatus === 'partial' && (
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
                       Amount Paid (₹)
@@ -455,7 +427,7 @@ export function PurchasesPage() {
                   </div>
                 )}
 
-                {paymentStatus !== 'unpaid' && (
+                {purchaseStatus !== 'draft' && paymentStatus !== 'unpaid' && (
                   <>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -501,7 +473,7 @@ export function PurchasesPage() {
                   </>
                 )}
 
-                <div className={paymentStatus === 'unpaid' ? 'sm:col-span-2' : 'sm:col-span-2'}>
+                <div className={purchaseStatus === 'draft' || paymentStatus === 'unpaid' ? 'sm:col-span-2' : 'sm:col-span-2'}>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Notes</label>
                   <input
                     value={notes}
@@ -621,6 +593,182 @@ export function PurchasesPage() {
           </div>
         </div>
       )}
+
+      {/* Confirm Draft Stock Purchase Modal */}
+      {confirmTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 shadow-lg space-y-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-slate-900">Confirm Draft Stock Purchase</h2>
+              <p className="text-xs text-slate-500">
+                PO <span className="font-mono-num font-semibold">{confirmTarget.purchaseNumber}</span> ·{' '}
+                {confirmTarget.supplierName} · Total{' '}
+                <span className="font-mono-num font-semibold text-slate-900">
+                  {formatINR(confirmTarget.totalAmount)}
+                </span>
+              </p>
+            </div>
+            <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-1">
+              <p className="font-medium">
+                Confirming this draft PO will immediately add these items into sellable inventory and
+                record the supplier liability.
+              </p>
+              <p className="text-amber-800">
+                Items:{' '}
+                {confirmTarget.items
+                  .map((i) => `${i.productNameSnapshot} (${formatQty(i.quantity)})`)
+                  .join(', ')}
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={confirming}
+                onClick={() => setConfirmTarget(null)}
+                className="px-4 py-2 text-sm border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={confirming}
+                onClick={() => void handleConfirmPurchase(confirmTarget.id)}
+                className="px-4 py-2 text-sm font-medium bg-emerald-700 hover:bg-emerald-600 disabled:opacity-60 text-white rounded-lg cursor-pointer"
+              >
+                {confirming ? 'Confirming...' : 'Confirm Stock Entry'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
+
+export function PurchasesTablePanel({
+  loading,
+  loadFailed,
+  error,
+  purchases,
+  onRetry,
+  onConfirmPrompt,
+  onPayPrompt,
+}: {
+  loading: boolean;
+  loadFailed: boolean;
+  error: string;
+  purchases: Purchase[];
+  onRetry: () => void;
+  onConfirmPrompt: (p: Purchase) => void;
+  onPayPrompt: (p: Purchase) => void;
+}) {
+  return (
+    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      {loading ? (
+        <div className="p-8 text-center text-sm text-slate-500">Loading purchases...</div>
+      ) : loadFailed ? (
+        <div data-testid="purchases-load-error" className="p-8 text-center space-y-3">
+          <p className="text-sm font-semibold text-rose-700">Unable to load stock purchases</p>
+          <p className="text-xs text-rose-600">{error || 'Request failed'}</p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="px-4 py-2 text-xs font-medium bg-blue-900 hover:bg-blue-800 text-white rounded-lg cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      ) : purchases.length === 0 ? (
+        <div className="p-10 text-center">
+          <p className="text-sm text-slate-600">No stock purchases recorded yet.</p>
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 border-b border-slate-200 text-left text-xs font-medium text-slate-500">
+              <tr>
+                <th className="py-3 px-4">PO #</th>
+                <th className="py-3 px-4">Date</th>
+                <th className="py-3 px-4">Supplier</th>
+                <th className="py-3 px-4">Items</th>
+                <th className="py-3 px-4 text-right">Total Bill</th>
+                <th className="py-3 px-4 text-right">Paid</th>
+                <th className="py-3 px-4">Status</th>
+                <th className="py-3 px-4 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {purchases.map((p) => (
+                <tr key={p.id} className="hover:bg-slate-50">
+                  <td className="py-3 px-4 font-mono-num font-medium text-slate-900">
+                    {p.purchaseNumber}
+                  </td>
+                  <td className="py-3 px-4 text-xs text-slate-500 whitespace-nowrap">
+                    {formatDateTime(p.purchaseDate)}
+                  </td>
+                  <td className="py-3 px-4 font-medium text-slate-800">{p.supplierName}</td>
+                  <td className="py-3 px-4 text-xs text-slate-600">
+                    {p.items
+                      .map((i) => `${i.productNameSnapshot} (${formatQty(i.quantity)})`)
+                      .join(', ')}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono-num font-semibold text-slate-900">
+                    {formatINR(p.totalAmount)}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono-num text-emerald-700">
+                    <div>{formatINR(p.amountPaid)}</div>
+                    {p.payments && p.payments.length > 0 && (
+                      <div className="text-[11px] text-slate-400">
+                        {p.payments
+                          .slice(0, 2)
+                          .map((pay) => `${pay.paymentMethod.toUpperCase()} ${formatDate(pay.paymentDate)}`)
+                          .join(', ')}
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 text-xs">
+                    <span
+                      className={`font-semibold capitalize ${
+                        p.paymentStatus === 'paid'
+                          ? 'text-emerald-700'
+                          : p.paymentStatus === 'partial'
+                            ? 'text-amber-700'
+                            : 'text-rose-700'
+                      }`}
+                    >
+                      {p.paymentStatus}
+                    </span>
+                    <span className="text-slate-400"> · {p.status}</span>
+                  </td>
+                  <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
+                    {p.status === 'draft' && (
+                      <button
+                        type="button"
+                        onClick={() => onConfirmPrompt(p)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-emerald-700 text-white rounded cursor-pointer"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Confirm Stock</span>
+                      </button>
+                    )}
+                    {p.status === 'confirmed' && p.balanceDue > 0.01 && (
+                      <button
+                        type="button"
+                        onClick={() => onPayPrompt(p)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-slate-200 rounded hover:bg-slate-100 cursor-pointer"
+                      >
+                        <IndianRupee className="h-3.5 w-3.5" />
+                        <span>Pay Due</span>
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+

@@ -33,7 +33,7 @@ A full-stack inventory, POS billing, customer credit (udhaar), supplier purchase
 
 - **Startup & 24-Hour Automated Backups**:
   - The first scheduled backup runs immediately after `server.ts` starts listening and repeats every 24 hours.
-  - Duplicate jobs within the same process are prevented by an in-memory promise mutex, and multi-instance concurrency is coordinated via PostgreSQL advisory lock `pg_try_advisory_xact_lock(904216)` plus a 23-hour recent-backup deduplication check.
+  - Duplicate jobs within the same process are prevented by an in-memory promise mutex, and multi-instance concurrency is coordinated via PostgreSQL advisory locks `pg_try_advisory_lock(904218)` (scheduled deduplication) -> `pg_advisory_lock(904217)` (backup mutation serialization) plus a 23-hour recent-backup deduplication check.
 - **Checksums & Retention Safety**:
   - Every snapshot computes and stores a SHA-256 digest in `backup_logs`, logs failures if any step errors, and preserves `BACKUP_RETENTION_DAYS` (default `30`).
   - Retention pruning **never** deletes the last verified/successful backup on disk.

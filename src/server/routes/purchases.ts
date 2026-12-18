@@ -72,8 +72,12 @@ router.get(
       db.select().from(supplierPayments).orderBy(desc(supplierPayments.paymentDate)),
     ]);
 
+    const confirmedPurchases = allPurchases.filter((p) => p.status === 'confirmed');
+    const confirmedPurchaseIds = new Set(confirmedPurchases.map((p) => p.id));
+
     const paymentsBySupplier = new Map<number, Array<Record<string, unknown>>>();
     for (const p of allPayments) {
+      if (!confirmedPurchaseIds.has(p.purchaseId)) continue;
       const arr = paymentsBySupplier.get(p.supplierId) ?? [];
       arr.push({ ...p, amount: toNum(p.amount) });
       paymentsBySupplier.set(p.supplierId, arr);
@@ -81,7 +85,7 @@ router.get(
 
     const list = allSuppliers.map((s) => {
       const suppliedProducts = allProducts.filter((p) => p.supplierId === s.id);
-      const supplierPurchases = allPurchases.filter((p) => p.supplierId === s.id);
+      const supplierPurchases = confirmedPurchases.filter((p) => p.supplierId === s.id);
       const supplierPayRows = paymentsBySupplier.get(s.id) ?? [];
       const totalPurchased = supplierPurchases.reduce((acc, p) => acc + toNum(p.totalAmount), 0);
       const totalPaid =
@@ -261,16 +265,21 @@ router.get(
     }
 
     const list = allPurchases.map((p) => {
-      const payRows = paymentsMap.get(p.id) ?? [];
-      const paidSum =
-        payRows.length > 0
+      const isConfirmed = p.status === 'confirmed';
+      const payRows = isConfirmed ? paymentsMap.get(p.id) ?? [] : [];
+      const paidSum = isConfirmed
+        ? payRows.length > 0
           ? payRows.reduce((acc, r) => acc + toNum(r.amount), 0)
-          : toNum(p.amountPaid);
+          : toNum(p.amountPaid)
+        : 0;
       return {
         ...p,
         totalAmount: toNum(p.totalAmount),
         amountPaid: Number(paidSum.toFixed(2)),
-        balanceDue: Math.max(0, Number((toNum(p.totalAmount) - paidSum).toFixed(2))),
+        balanceDue: isConfirmed
+          ? Math.max(0, Number((toNum(p.totalAmount) - paidSum).toFixed(2)))
+          : 0,
+        paymentStatus: isConfirmed ? p.paymentStatus : 'unpaid',
         supplierName: supplierMap.get(p.supplierId)?.name ?? `Supplier #${p.supplierId}`,
         items: itemsMap.get(p.id) ?? [],
         payments: payRows,
@@ -412,27 +421,32 @@ router.post(
           });
         }
 
-        const rawPaid =
-          b.paymentStatus === 'paid'
-            ? totalAmount
-            : b.paymentStatus === 'unpaid'
-              ? 0
-              : toNum(b.amountPaid, totalAmount);
+        let amountPaid = 0;
+        let paymentStatus: 'paid' | 'partial' | 'unpaid' = 'unpaid';
 
-        if (rawPaid > totalAmount + 0.01) {
-          throw new HttpError(
-            400,
-            `Initial amount paid (₹${rawPaid.toFixed(2)}) cannot exceed total purchase amount (₹${totalAmount.toFixed(2)})`
-          );
+        if (status === 'confirmed') {
+          const rawPaid =
+            b.paymentStatus === 'paid'
+              ? totalAmount
+              : b.paymentStatus === 'unpaid'
+                ? 0
+                : toNum(b.amountPaid, totalAmount);
+
+          if (rawPaid > totalAmount + 0.01) {
+            throw new HttpError(
+              400,
+              `Initial amount paid (₹${rawPaid.toFixed(2)}) cannot exceed total purchase amount (₹${totalAmount.toFixed(2)})`
+            );
+          }
+
+          amountPaid = roundMoney(Math.min(totalAmount, Math.max(0, rawPaid)));
+          paymentStatus =
+            amountPaid >= totalAmount - 0.01
+              ? 'paid'
+              : amountPaid > 0
+                ? 'partial'
+                : 'unpaid';
         }
-
-        const amountPaid = roundMoney(Math.min(totalAmount, Math.max(0, rawPaid)));
-        const paymentStatus =
-          amountPaid >= totalAmount - 0.01
-            ? 'paid'
-            : amountPaid > 0
-              ? 'partial'
-              : 'unpaid';
 
         const dateCompact = todayIsoDate().replaceAll('-', '');
         const purchaseNumber = `PO-${dateCompact}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -462,7 +476,7 @@ router.post(
           });
         }
 
-        if (amountPaid > 0) {
+        if (status === 'confirmed' && amountPaid > 0) {
           await tx.insert(supplierPayments).values({
             supplierId,
             purchaseId: purchaseRow.id,
@@ -530,7 +544,14 @@ router.post(
           .limit(1);
         if (rows.length === 0) throw new HttpError(404, 'Purchase not found');
         const p = rows[0];
-        if (p.status === 'confirmed') throw new HttpError(400, 'Purchase is already confirmed');
+        if (p.status !== 'draft') {
+          throw new HttpError(
+            400,
+            p.status === 'confirmed'
+              ? 'Purchase is already confirmed'
+              : `Cannot confirm purchase with status "${p.status}"`
+          );
+        }
 
         const items = await tx
           .select()
@@ -549,9 +570,23 @@ router.post(
           req.dbUser!.id
         );
 
+        const existingPayments = await tx
+          .select()
+          .from(supplierPayments)
+          .where(eq(supplierPayments.purchaseId, id));
+        const total = toNum(p.totalAmount);
+        const paidSum = roundMoney(existingPayments.reduce((acc, r) => acc + toNum(r.amount), 0));
+        const clampedPaid = Math.min(total, paidSum);
+        const normalizedPaymentStatus =
+          clampedPaid >= total - 0.01 ? 'paid' : clampedPaid > 0 ? 'partial' : 'unpaid';
+
         const [saved] = await tx
           .update(purchases)
-          .set({ status: 'confirmed' })
+          .set({
+            status: 'confirmed',
+            amountPaid: toMoneyStr(clampedPaid),
+            paymentStatus: normalizedPaymentStatus,
+          })
           .where(eq(purchases.id, id))
           .returning();
 
@@ -610,6 +645,12 @@ router.post(
         if (rows.length === 0) throw new HttpError(404, 'Purchase not found');
 
         const p = rows[0];
+        if (p.status !== 'confirmed') {
+          throw new HttpError(
+            400,
+            `Cannot record payment for draft purchase ${p.purchaseNumber}. Confirm stock receipt first.`
+          );
+        }
         const total = toNum(p.totalAmount);
         const existingPayments = await tx
           .select()

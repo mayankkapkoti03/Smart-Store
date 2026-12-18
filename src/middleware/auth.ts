@@ -3,6 +3,7 @@ import type { NextFunction, Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { count, eq, sql } from 'drizzle-orm';
 import { adminAuth, isFirebaseAdminConfigured } from '../lib/firebase-admin.ts';
+import { ADMIN_BOOTSTRAP_LOCK_KEY } from '../db/advisoryLocks.ts';
 import { db } from '../db/index.ts';
 import { shopSettings, users } from '../db/schema.ts';
 import {
@@ -248,7 +249,7 @@ export async function bootstrapInitialAdmin(params: {
 
   return db.transaction(async (tx) => {
     // PostgreSQL transaction-scoped advisory lock prevents concurrent first-admin creation races
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(904215)`);
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${sql.raw(String(ADMIN_BOOTSTRAP_LOCK_KEY))})`);
 
     const [{ total }] = await tx.select({ total: count() }).from(users);
     if (total > 0) {

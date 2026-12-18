@@ -100,14 +100,14 @@ class PGlitePool {
   }
 }
 
-function quoteIdent(ident: string): string {
+export function quoteIdent(ident: string): string {
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(ident)) {
     throw new Error(`Invalid SQL identifier: ${ident}`);
   }
   return `"${ident}"`;
 }
 
-const SCHEMA_TABLES_DDL = `
+export const SCHEMA_TABLES_DDL = `
   CREATE TABLE users (
     id SERIAL PRIMARY KEY,
     uid TEXT NOT NULL UNIQUE,
@@ -221,6 +221,7 @@ const SCHEMA_TABLES_DDL = `
   CREATE TABLE sales (
     id SERIAL PRIMARY KEY,
     invoice_number TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT,
     customer_id INTEGER REFERENCES customers(id),
     subtotal NUMERIC(12, 2) NOT NULL,
     discount_amount NUMERIC(12, 2) NOT NULL DEFAULT '0.00',
@@ -234,6 +235,14 @@ const SCHEMA_TABLES_DDL = `
     cancelled_at TIMESTAMP,
     cancel_reason TEXT NOT NULL DEFAULT ''
   );
+
+  CREATE UNIQUE INDEX sales_idempotency_key_unique_idx
+    ON sales (idempotency_key)
+    WHERE idempotency_key IS NOT NULL AND idempotency_key <> '';
+
+  CREATE UNIQUE INDEX products_active_sku_barcode_unique_idx
+    ON products (LOWER(TRIM(sku_barcode)))
+    WHERE is_active = true AND TRIM(sku_barcode) <> '';
 
   CREATE TABLE sale_items (
     id SERIAL PRIMARY KEY,
@@ -368,6 +377,7 @@ const SCHEMA_TABLES_DDL = `
     row_counts TEXT NOT NULL DEFAULT '{}',
     retention_days INTEGER NOT NULL DEFAULT 30,
     error_message TEXT NOT NULL DEFAULT '',
+    deletion_state TEXT NOT NULL DEFAULT '',
     triggered_by_user_id INTEGER REFERENCES users(id),
     created_at TIMESTAMP NOT NULL DEFAULT now()
   );
@@ -399,6 +409,10 @@ export function createAdminTestPool(): Pool {
     database: process.env['SQL_DB_NAME'],
     max: 5,
     connectionTimeoutMillis: 15000,
+    options: '-c TimeZone=UTC',
+    onConnect: async (client) => {
+      await client.query("SET TIME ZONE 'UTC'");
+    },
   });
 }
 
@@ -424,7 +438,7 @@ async function createPGliteSchema(schemaName: string): Promise<void> {
   `);
 
   if (isFirstInit || global._pgliteSchema === schemaName) {
-    await pglite.exec(`SET search_path TO ${qSchema}`);
+    await pglite.exec(`SET search_path TO ${qSchema}; SET TIME ZONE 'UTC';`);
   }
 }
 

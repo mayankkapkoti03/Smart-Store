@@ -17,9 +17,13 @@ import {
 } from '../../middleware/auth.ts';
 import {
   HttpError,
+  getPgErrorInfo,
+  getProductExpiryFlags,
   handleRouteError,
   logAudit,
   normalizeBarcode,
+  parseStrictNumber,
+  todayIsoDate,
   toMoneyStr,
   toNum,
   toQtyStr,
@@ -27,6 +31,38 @@ import {
 } from '../helpers.ts';
 
 const router = Router();
+
+function parseOptionalSupplierId(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'boolean' || typeof raw === 'object') {
+    throw new HttpError(400, 'Invalid supplier ID');
+  }
+  if (typeof raw === 'string' && !/^\d+$/.test(raw.trim())) {
+    throw new HttpError(400, 'Invalid supplier ID');
+  }
+  const sid = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(sid) || sid <= 0) {
+    throw new HttpError(400, 'Invalid supplier ID');
+  }
+  return sid;
+}
+
+async function assertActiveSupplier(
+  executor: Pick<typeof db, 'select'>,
+  supplierId: number
+): Promise<void> {
+  const supRows = await executor
+    .select({ id: suppliers.id, name: suppliers.name, isActive: suppliers.isActive })
+    .from(suppliers)
+    .where(eq(suppliers.id, supplierId))
+    .limit(1);
+  if (supRows.length === 0) {
+    throw new HttpError(404, `Selected supplier #${supplierId} not found`);
+  }
+  if (!supRows[0].isActive) {
+    throw new HttpError(400, `Selected supplier "${supRows[0].name}" is inactive`);
+  }
+}
 
 function canViewPurchaseCost(user: AuthRequest['dbUser']): boolean {
   if (!user) return false;
@@ -61,15 +97,13 @@ router.get(
     ]);
 
     const supplierMap = new Map(allSuppliers.map((s) => [s.id, s]));
-    const today = new Date().toISOString().slice(0, 10);
-    const soonDate = new Date();
-    soonDate.setDate(soonDate.getDate() + 30);
-    const soonStr = soonDate.toISOString().slice(0, 10);
+    const today = todayIsoDate();
 
     let list = allProducts.map((p) => {
       const qty = toNum(p.stockQuantity);
       const min = toNum(p.minStockThreshold);
       const supplier = p.supplierId ? supplierMap.get(p.supplierId) : undefined;
+      const { isExpired, isExpiringSoon } = getProductExpiryFlags(p.expiryDate, today, 30);
       return {
         ...p,
         purchasePrice: showPurchaseCost ? toNum(p.purchasePrice) : 0,
@@ -80,8 +114,8 @@ router.get(
         supplierName: supplier?.name ?? '',
         supplierPhone: supplier?.phone ?? '',
         stockStatus: qty <= 0 ? 'out' : qty <= min ? 'low' : 'in_stock',
-        isExpiringSoon: Boolean(p.expiryDate && p.expiryDate <= soonStr),
-        isExpired: Boolean(p.expiryDate && p.expiryDate < today),
+        isExpiringSoon,
+        isExpired,
       };
     });
 
@@ -207,31 +241,55 @@ router.post(
   requireAuth,
   requirePermission('canManageInventory'),
   async (req: AuthRequest, res) => {
+    let attemptedSku = '';
     try {
       const b = req.body ?? {};
       const name = typeof b.name === 'string' ? b.name.trim() : '';
       if (!name) throw new HttpError(400, 'Product name is required');
 
-      const purchasePrice = toNum(b.purchasePrice, 0);
-      const sellingPrice = toNum(b.sellingPrice, 0);
-      const stockQuantity = toNum(b.stockQuantity, 0);
-      const minStockThreshold = toNum(b.minStockThreshold, 5);
-      const recommendedReorderQty = toNum(b.recommendedReorderQty, 20);
-
-      if (purchasePrice < 0 || sellingPrice < 0 || stockQuantity < 0 || minStockThreshold < 0) {
-        throw new HttpError(400, 'Prices and quantities cannot be negative');
-      }
+      const purchasePrice = parseStrictNumber(b.purchasePrice, 'Purchase price', {
+        required: true,
+        min: 0,
+      });
+      const allowZeroSellingPrice = Boolean(b.allowZeroSellingPrice && req.dbUser!.role === 'admin');
+      const sellingPrice = parseStrictNumber(b.sellingPrice, 'Selling price', {
+        required: true,
+        min: 0,
+        gtZero: !allowZeroSellingPrice,
+      });
+      const stockQuantity = parseStrictNumber(b.stockQuantity, 'Opening stock quantity', {
+        defaultValue: 0,
+        min: 0,
+      });
+      const minStockThreshold = parseStrictNumber(b.minStockThreshold, 'Minimum stock threshold', {
+        defaultValue: 5,
+        min: 0,
+      });
+      const recommendedReorderQty = parseStrictNumber(
+        b.recommendedReorderQty,
+        'Recommended reorder quantity',
+        {
+          defaultValue: 20,
+          gtZero: true,
+        }
+      );
 
       const skuBarcode = normalizeBarcode(b.skuBarcode);
-      const supplierId = b.supplierId ? Number(b.supplierId) : null;
+      attemptedSku = skuBarcode;
+      const supplierId = parseOptionalSupplierId(b.supplierId);
       const expiryDate = validateIsoDate(b.expiryDate, 'Expiry date');
 
       const created = await db.transaction(async (tx) => {
+        if (supplierId !== null) {
+          await assertActiveSupplier(tx, supplierId);
+        }
+
         if (skuBarcode) {
-          const allExisting = await tx
+          const activeExisting = await tx
             .select({ id: products.id, name: products.name, skuBarcode: products.skuBarcode })
-            .from(products);
-          const dup = allExisting.find(
+            .from(products)
+            .where(eq(products.isActive, true));
+          const dup = activeExisting.find(
             (p) => p.skuBarcode.trim().toLowerCase() === skuBarcode.toLowerCase()
           );
           if (dup) {
@@ -256,7 +314,7 @@ router.post(
             unit: typeof b.unit === 'string' && b.unit.trim() ? b.unit.trim() : 'piece',
             minStockThreshold: toQtyStr(minStockThreshold),
             recommendedReorderQty: toQtyStr(recommendedReorderQty),
-            supplierId: supplierId && Number.isInteger(supplierId) ? supplierId : null,
+            supplierId,
             expiryDate,
             isActive: true,
           })
@@ -289,6 +347,39 @@ router.post(
 
       res.status(201).json({ product: created });
     } catch (error) {
+      const pgErr = getPgErrorInfo(error);
+      if (
+        pgErr.code === '23505' &&
+        (pgErr.constraint === 'products_active_sku_barcode_unique_idx' ||
+          pgErr.message?.includes('products_active_sku_barcode_unique_idx') ||
+          pgErr.detail?.toLowerCase().includes('sku_barcode'))
+      ) {
+        handleRouteError(
+          res,
+          'Failed to create product',
+          new HttpError(
+            409,
+            `Barcode / SKU "${attemptedSku}" is already assigned to another active product.`
+          )
+        );
+        return;
+      }
+      if (pgErr.code === '23503') {
+        handleRouteError(
+          res,
+          'Failed to create product',
+          new HttpError(400, 'Selected supplier does not exist')
+        );
+        return;
+      }
+      if (pgErr.code === '22P02') {
+        handleRouteError(
+          res,
+          'Failed to create product',
+          new HttpError(400, 'Invalid numeric or reference input format')
+        );
+        return;
+      }
       handleRouteError(res, 'Failed to create product', error);
     }
   }
@@ -299,6 +390,7 @@ router.put(
   requireAuth,
   requirePermission('canManageInventory'),
   async (req: AuthRequest, res) => {
+    let attemptedSku = '';
     try {
       const id = Number(req.params.id);
       if (!Number.isInteger(id)) throw new HttpError(400, 'Invalid product ID');
@@ -306,14 +398,35 @@ router.put(
       const name = typeof b.name === 'string' ? b.name.trim() : '';
       if (!name) throw new HttpError(400, 'Product name is required');
 
-      const purchasePrice = toNum(b.purchasePrice, 0);
-      const sellingPrice = toNum(b.sellingPrice, 0);
-      const minStockThreshold = toNum(b.minStockThreshold, 5);
-      const recommendedReorderQty = toNum(b.recommendedReorderQty, 20);
-      if (purchasePrice < 0 || sellingPrice < 0 || minStockThreshold < 0) {
-        throw new HttpError(400, 'Prices and thresholds cannot be negative');
+      const purchasePrice = parseStrictNumber(b.purchasePrice, 'Purchase price', {
+        required: true,
+        min: 0,
+      });
+      const allowZeroSellingPrice = Boolean(b.allowZeroSellingPrice && req.dbUser!.role === 'admin');
+      const sellingPrice = parseStrictNumber(b.sellingPrice, 'Selling price', {
+        required: true,
+        min: 0,
+        gtZero: !allowZeroSellingPrice,
+      });
+      const minStockThreshold = parseStrictNumber(b.minStockThreshold, 'Minimum stock threshold', {
+        defaultValue: 5,
+        min: 0,
+      });
+      const recommendedReorderQty = parseStrictNumber(
+        b.recommendedReorderQty,
+        'Recommended reorder quantity',
+        {
+          defaultValue: 20,
+          gtZero: true,
+        }
+      );
+
+      if (b.isActive !== undefined && typeof b.isActive !== 'boolean') {
+        throw new HttpError(400, 'isActive must be a boolean');
       }
 
+      const hasSupplierField = b.supplierId !== undefined;
+      const parsedSupplierId = hasSupplierField ? parseOptionalSupplierId(b.supplierId) : null;
       const nextExpiryDate =
         b.expiryDate !== undefined ? validateIsoDate(b.expiryDate, 'Expiry date') : undefined;
 
@@ -326,13 +439,21 @@ router.put(
           .limit(1);
         if (existing.length === 0) throw new HttpError(404, 'Product not found');
 
+        if (hasSupplierField && parsedSupplierId !== null) {
+          await assertActiveSupplier(tx, parsedSupplierId);
+        }
+
+        const nextIsActive = typeof b.isActive === 'boolean' ? b.isActive : existing[0].isActive;
         const nextSku =
           b.skuBarcode !== undefined ? normalizeBarcode(b.skuBarcode) : existing[0].skuBarcode;
-        if (nextSku) {
-          const allExisting = await tx
+        attemptedSku = nextSku;
+
+        if (nextIsActive && nextSku) {
+          const activeExisting = await tx
             .select({ id: products.id, name: products.name, skuBarcode: products.skuBarcode })
-            .from(products);
-          const dup = allExisting.find(
+            .from(products)
+            .where(eq(products.isActive, true));
+          const dup = activeExisting.find(
             (p) => p.id !== id && p.skuBarcode.trim().toLowerCase() === nextSku.toLowerCase()
           );
           if (dup) {
@@ -358,14 +479,9 @@ router.put(
             unit: typeof b.unit === 'string' && b.unit.trim() ? b.unit.trim() : existing[0].unit,
             minStockThreshold: toQtyStr(minStockThreshold),
             recommendedReorderQty: toQtyStr(recommendedReorderQty),
-            supplierId:
-              b.supplierId !== undefined
-                ? b.supplierId
-                  ? Number(b.supplierId)
-                  : null
-                : existing[0].supplierId,
+            supplierId: hasSupplierField ? parsedSupplierId : existing[0].supplierId,
             expiryDate: nextExpiryDate !== undefined ? nextExpiryDate : existing[0].expiryDate,
-            isActive: typeof b.isActive === 'boolean' ? b.isActive : existing[0].isActive,
+            isActive: nextIsActive,
             updatedAt: new Date(),
           })
           .where(eq(products.id, id))
@@ -396,6 +512,39 @@ router.put(
 
       res.json({ product: updated });
     } catch (error) {
+      const pgErr = getPgErrorInfo(error);
+      if (
+        pgErr.code === '23505' &&
+        (pgErr.constraint === 'products_active_sku_barcode_unique_idx' ||
+          pgErr.message?.includes('products_active_sku_barcode_unique_idx') ||
+          pgErr.detail?.toLowerCase().includes('sku_barcode'))
+      ) {
+        handleRouteError(
+          res,
+          'Failed to update product',
+          new HttpError(
+            409,
+            `Barcode / SKU "${attemptedSku}" is already assigned to another active product.`
+          )
+        );
+        return;
+      }
+      if (pgErr.code === '23503') {
+        handleRouteError(
+          res,
+          'Failed to update product',
+          new HttpError(400, 'Selected supplier does not exist')
+        );
+        return;
+      }
+      if (pgErr.code === '22P02') {
+        handleRouteError(
+          res,
+          'Failed to update product',
+          new HttpError(400, 'Invalid numeric or reference input format')
+        );
+        return;
+      }
       handleRouteError(res, 'Failed to update product', error);
     }
   }
@@ -451,8 +600,10 @@ router.post(
       if (!Number.isInteger(id)) throw new HttpError(400, 'Invalid product ID');
 
       const { type, quantity, notes, allowNegative } = req.body ?? {};
-      const qty = toNum(quantity, 0);
-      if (qty <= 0) throw new HttpError(400, 'Quantity must be greater than zero');
+      const qty = parseStrictNumber(quantity, 'Adjustment quantity', {
+        required: true,
+        gtZero: true,
+      });
       if (type !== 'in' && type !== 'out') {
         throw new HttpError(400, 'Adjustment type must be "in" or "out"');
       }
@@ -655,17 +806,21 @@ router.post(
   async (req: AuthRequest, res) => {
     try {
       const { productId, orderQty, supplierId } = req.body ?? {};
-      const pid = Number(productId);
-      const qty = toNum(orderQty, 0);
-      if (!Number.isInteger(pid) || qty <= 0) {
-        throw new HttpError(400, 'Valid productId and positive orderQty are required');
+      const pid = parseStrictNumber(productId, 'Product ID', { required: true, gtZero: true });
+      if (!Number.isInteger(pid)) {
+        throw new HttpError(400, 'Invalid productId');
       }
+      const qty = parseStrictNumber(orderQty, 'Order quantity', { required: true, gtZero: true });
+      const explicitSupplierId = parseOptionalSupplierId(supplierId);
 
       const pRows = await db.select().from(products).where(eq(products.id, pid)).limit(1);
       if (pRows.length === 0) throw new HttpError(404, 'Product not found');
       const product = pRows[0];
 
-      const resolvedSupplierId = supplierId ? Number(supplierId) : product.supplierId;
+      if (explicitSupplierId !== null) {
+        await assertActiveSupplier(db, explicitSupplierId);
+      }
+      const resolvedSupplierId = explicitSupplierId ?? product.supplierId;
 
       const [saved] = await db
         .insert(reorderItems)
