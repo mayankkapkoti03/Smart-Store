@@ -344,6 +344,7 @@ export function DailyCashClosingPanel({
   savingClosing,
   closingMsg,
   onSaveClosing,
+  userRole,
 }: {
   closingDate: string;
   onChangeClosingDate: (val: string) => void;
@@ -355,7 +356,9 @@ export function DailyCashClosingPanel({
   savingClosing: boolean;
   closingMsg: string;
   onSaveClosing: (e: FormEvent) => void;
+  userRole?: string;
 }) {
+  const lockedForNonAdmin = Boolean(closingData.existingClosing) && userRole === 'staff';
   return (
     <div className="space-y-6">
       {closingMsg && (
@@ -473,16 +476,23 @@ export function DailyCashClosingPanel({
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
               />
             </div>
+            {lockedForNonAdmin && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                This date is already closed. Only a Shop Admin can update a closed day&apos;s cash count and variance.
+              </div>
+            )}
             <button
               type="submit"
-              disabled={savingClosing}
-              className="w-full py-2.5 text-sm font-medium bg-blue-900 hover:bg-blue-800 text-white rounded-lg cursor-pointer"
+              disabled={savingClosing || lockedForNonAdmin}
+              className="w-full py-2.5 text-sm font-medium bg-blue-900 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed text-white rounded-lg cursor-pointer"
             >
               {savingClosing
                 ? 'Saving...'
-                : closingData.existingClosing
-                  ? 'Update Cash Reconciliation'
-                  : 'Save Daily Cash Reconciliation'}
+                : lockedForNonAdmin
+                  ? 'Day Already Closed (Admin Only)'
+                  : closingData.existingClosing
+                    ? 'Update Cash Reconciliation'
+                    : 'Save Daily Cash Reconciliation'}
             </button>
           </form>
         </div>
@@ -551,7 +561,7 @@ export function DailyCashClosingPanel({
   );
 }
 
-export function ReportsPage() {
+export function ReportsPage({ userRole }: { userRole?: string } = {}) {
   const today = todayDateInput();
   const thirtyDaysAgo = addDaysToIsoDate(today, -29);
 
@@ -811,6 +821,7 @@ export function ReportsPage() {
               savingClosing={savingClosing}
               closingMsg={closingMsg}
               onSaveClosing={handleSaveClosing}
+              userRole={userRole}
             />
           )}
 
@@ -820,6 +831,7 @@ export function ReportsPage() {
                 <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
                   Daily Sales Breakdown
                 </div>
+                <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
@@ -846,6 +858,7 @@ export function ReportsPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
 
               <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -855,6 +868,7 @@ export function ReportsPage() {
                     Reflects gross sales minus refunds processed in each IST month (can be negative in refund-only months).
                   </div>
                 </div>
+                <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
@@ -885,6 +899,7 @@ export function ReportsPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
             </div>
           )}
@@ -895,6 +910,7 @@ export function ReportsPage() {
                 <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
                   Best-Selling Products
                 </div>
+                <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
@@ -919,12 +935,14 @@ export function ReportsPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
 
               <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
                   Slow-Moving Products
                 </div>
+                <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
@@ -947,6 +965,7 @@ export function ReportsPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
             </div>
           )}
@@ -1024,6 +1043,7 @@ export function ReportsPage() {
                 <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
                   Customer Udhaar Report
                 </div>
+                <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
@@ -1053,12 +1073,14 @@ export function ReportsPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
 
               <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
                   Customer Payment History
                 </div>
+                <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
@@ -1083,6 +1105,7 @@ export function ReportsPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
             </div>
           )}
@@ -1094,6 +1117,7 @@ export function ReportsPage() {
                   <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
                     Supplier Purchases Report
                   </div>
+                  <div className="overflow-x-auto">
                   <table className="w-full text-xs">
                     <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                       <tr>
@@ -1118,12 +1142,14 @@ export function ReportsPage() {
                       ))}
                     </tbody>
                   </table>
+                  </div>
                 </div>
 
                 <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                   <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
                     Supplier Payments Ledger (by Payment Date)
                   </div>
+                  <div className="overflow-x-auto">
                   <table className="w-full text-xs">
                     <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                       <tr>
@@ -1162,6 +1188,7 @@ export function ReportsPage() {
                       )}
                     </tbody>
                   </table>
+                  </div>
                 </div>
               </div>
 
@@ -1169,6 +1196,7 @@ export function ReportsPage() {
                 <div className="px-5 py-3.5 border-b border-slate-200 font-semibold text-slate-900">
                   Expenses Report
                 </div>
+                <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>
@@ -1193,6 +1221,7 @@ export function ReportsPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
             </div>
           )}

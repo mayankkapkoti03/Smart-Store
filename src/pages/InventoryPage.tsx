@@ -3,6 +3,7 @@ import { MessageCircle, Plus, Trash2, CheckCircle2 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import type { StockMovement } from '../types/shop.ts';
 import { buildWhatsAppUrl, formatDateTime, formatINR, formatQty } from '../utils/format.ts';
+import { parseApiError, readResponseJsonSafe } from '../utils/http.ts';
 
 interface ReorderCandidate {
   productId: number;
@@ -53,9 +54,19 @@ export function InventoryPage() {
         authFetch('/api/reorder'),
         authFetch('/api/inventory/movements'),
       ]);
-      if (!reorderRes.ok || !movRes.ok) throw new Error('Failed to load inventory data');
-      const reorderJson = await reorderRes.json();
-      const movJson = await movRes.json();
+      if (!reorderRes.ok) {
+        throw new Error(await parseApiError(reorderRes, 'Failed to load reorder list'));
+      }
+      if (!movRes.ok) {
+        throw new Error(await parseApiError(movRes, 'Failed to load stock movements'));
+      }
+      const reorderJson = await readResponseJsonSafe<{
+        needingReorder?: ReorderCandidate[];
+        draftList?: DraftReorderItem[];
+      }>(reorderRes, 'Failed to load reorder list');
+      const movJson = await readResponseJsonSafe<{
+        movements?: StockMovement[];
+      }>(movRes, 'Failed to load stock movements');
       setCandidates(reorderJson.needingReorder ?? []);
       setDraftList(reorderJson.draftList ?? []);
       setMovements(movJson.movements ?? []);
@@ -71,6 +82,7 @@ export function InventoryPage() {
   }, []);
 
   async function handleAddToReorder(c: ReorderCandidate) {
+    setError('');
     const qty = Number(customQtys[c.productId] ?? c.recommendedOrderQty);
     try {
       const res = await authFetch('/api/reorder', {
@@ -81,7 +93,7 @@ export function InventoryPage() {
           supplierId: c.supplierId,
         }),
       });
-      if (!res.ok) throw new Error('Failed to add to reorder list');
+      if (!res.ok) throw new Error(await parseApiError(res, 'Failed to add to reorder list'));
       await loadInventory();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update reorder list');
@@ -89,8 +101,10 @@ export function InventoryPage() {
   }
 
   async function handleRemoveReorder(productId: number) {
+    setError('');
     try {
-      await authFetch(`/api/reorder/${productId}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/reorder/${productId}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(await parseApiError(res, 'Failed to remove item'));
       await loadInventory();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to remove item');
@@ -114,11 +128,13 @@ export function InventoryPage() {
   }
 
   async function handleMarkPoShared(items: DraftReorderItem[]) {
+    setError('');
     try {
-      await authFetch('/api/reorder/mark-shared', {
+      const res = await authFetch('/api/reorder/mark-shared', {
         method: 'POST',
         body: JSON.stringify({ productIds: items.map((i) => i.productId) }),
       });
+      if (!res.ok) throw new Error(await parseApiError(res, 'Failed to mark PO shared'));
       await loadInventory();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to mark PO shared');

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http, { type Server } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { createIsolatedSchema, dropIsolatedSchema } from './testDbSetup.ts';
 
@@ -22,10 +24,17 @@ const { db, pool } = await import('../src/db/index.ts');
 const {
   ADVISORY_LOCK_KEYS,
   ADMIN_BOOTSTRAP_LOCK_KEY,
+  CASH_CLOSING_LOCK_KEY,
   LAST_ACTIVE_ADMIN_LOCK_KEY,
 } = await import('../src/db/advisoryLocks.ts');
 const { setTokenVerifierForTest } = await import('../src/middleware/auth.ts');
-const { createApiApp, resolveTrustProxy } = await import('../server.ts');
+const {
+  createApiApp,
+  createGracefulShutdownHandler,
+  isScheduledBackupsDisabled,
+  maybeStartScheduledBackupLoop,
+  resolveTrustProxy,
+} = await import('../server.ts');
 const {
   BACKUP_MUTATION_LOCK_KEY,
   SCHEDULED_BACKUP_LOCK_KEY,
@@ -33,11 +42,13 @@ const {
   createDatabaseBackup,
   deleteBackupById,
   getBackupDir,
+  isBackupPruningDisabled,
   pruneExpiredBackups,
   pruneExpiredBackupsDetailed,
   recoverPendingBackupDeletions,
   resolveSafeBackupPath,
   restoreBackupIntoIsolatedSchema,
+  restoreDatabaseFromBackupById,
   runScheduledBackupOnce,
   sanitizeBackupErrorMessage,
   startScheduledBackupLoop,
@@ -46,8 +57,13 @@ const {
   withCrossInstanceBackupLock,
   withScheduledAndBackupMutationLocks,
 } = await import('../src/server/services/backupService.ts');
+const { createClient } = await import('@supabase/supabase-js');
 const {
+  checkSupabaseBackupConnectionWithObjects,
+  deleteBackupsFromSupabase,
+  downloadBackupFromSupabase,
   listSupabaseBackups,
+  normalizeSupabaseBucketName,
   normalizeSupabaseProjectUrl,
   resetSupabaseBackupClient,
   SupabaseUploadVerificationError,
@@ -57,6 +73,7 @@ const {
   auditLogs,
   backupLogs,
   creditTransactions,
+  customers,
   dailyCashClosings,
   expenses,
   products,
@@ -85,12 +102,17 @@ const {
 } = await import('../src/server/routes/reports.ts');
 const { updateUserAccessRecord } = await import('../src/server/routes/settings.ts');
 const {
+  REQUIRED_SCHEMA_INDEXES,
+  REQUIRED_SCHEMA_TABLES,
+  verifyDatabaseSchema,
+} = await import('../src/server/services/schemaHealthService.ts');
+const {
   formatDate,
   formatDateTime,
   todayDateInput,
   todayWeekdayIst,
 } = await import('../src/utils/format.ts');
-const { and, desc, eq, inArray } = await import('drizzle-orm');
+const { and, desc, eq, inArray, sql } = await import('drizzle-orm');
 
 const TOKENS: Record<
   string,
@@ -2493,10 +2515,26 @@ describe('Coco Smart Store — Production Hardening Suite (Isolated Schema)', ()
   });
 
   test('16. Batch 3 Hardening: Safe Trust Proxy, CORS Origin Allowlist, HTTP Security Headers & Tiered Rate Limiting', async () => {
-    // 1. Safe trust proxy parsing never returns permissive `true`
+    // 1. Safe trust proxy parsing never returns permissive `true`, detects Cloud Run/AI Studio proxy in non-test mode
     const prevTrustProxy = process.env['TRUST_PROXY'];
     const prevNodeEnv = process.env['NODE_ENV'];
+    const prevGoogleRuntime = process.env['GOOGLE_RUNTIME'];
+    const prevKService = process.env['K_SERVICE'];
+    const prevAppUrlForProxy = process.env['APP_URL'];
     try {
+      delete process.env['TRUST_PROXY'];
+      process.env['NODE_ENV'] = 'development';
+      process.env['GOOGLE_RUNTIME'] = 'nodejs22';
+      assert.equal(resolveTrustProxy(), 1);
+
+      delete process.env['GOOGLE_RUNTIME'];
+      delete process.env['K_SERVICE'];
+      process.env['APP_URL'] = 'https://ais-dev-preview.run.app';
+      assert.equal(resolveTrustProxy(), 1);
+
+      process.env['APP_URL'] = 'http://localhost:3000';
+      assert.equal(resolveTrustProxy(), 'loopback');
+
       process.env['TRUST_PROXY'] = 'true';
       process.env['NODE_ENV'] = 'production';
       assert.equal(resolveTrustProxy(), 1);
@@ -2511,6 +2549,12 @@ describe('Coco Smart Store — Production Hardening Suite (Isolated Schema)', ()
       else process.env['TRUST_PROXY'] = prevTrustProxy;
       if (prevNodeEnv === undefined) delete process.env['NODE_ENV'];
       else process.env['NODE_ENV'] = prevNodeEnv;
+      if (prevGoogleRuntime === undefined) delete process.env['GOOGLE_RUNTIME'];
+      else process.env['GOOGLE_RUNTIME'] = prevGoogleRuntime;
+      if (prevKService === undefined) delete process.env['K_SERVICE'];
+      else process.env['K_SERVICE'] = prevKService;
+      if (prevAppUrlForProxy === undefined) delete process.env['APP_URL'];
+      else process.env['APP_URL'] = prevAppUrlForProxy;
     }
 
     // 2. Security headers & CORS behavior on an isolated hardened app
@@ -2624,6 +2668,83 @@ describe('Coco Smart Store — Production Hardening Suite (Isolated Schema)', ()
       }
       if (prevAppUrl === undefined) delete process.env['APP_URL'];
       else process.env['APP_URL'] = prevAppUrl;
+    }
+
+    // 3. Forwarded & X-Forwarded-For handling: zero ValidationError logs with trustProxy=1 or false,
+    //    proper per-client IP bucketing with trustProxy=1, and anti-spoofing when trustProxy=false
+    const originalConsoleError = console.error;
+    const rateLimitErrors: string[] = [];
+    console.error = (...args: unknown[]) => {
+      const text = args.map((a) => (a instanceof Error ? `${a.name}: ${a.message}` : String(a))).join(' ');
+      if (text.includes('ERR_ERL_') || text.includes('ValidationError')) {
+        rateLimitErrors.push(text);
+      }
+      originalConsoleError.apply(console, args);
+    };
+
+    let proxyServer: Server | null = null;
+    let directServer: Server | null = null;
+    try {
+      const proxyApp = createApiApp({ trustProxy: 1, generalRateLimitMax: 2 });
+      const proxyUrl = await new Promise<string>((resolve) => {
+        proxyServer = proxyApp.listen(0, '127.0.0.1', () => {
+          const addr = proxyServer!.address();
+          assert.ok(addr && typeof addr === 'object');
+          resolve(`http://127.0.0.1:${addr.port}`);
+        });
+      });
+
+      const p1 = await fetch(`${proxyUrl}/api/me`, {
+        headers: {
+          'X-Forwarded-For': '203.0.113.10',
+          Forwarded: 'for=203.0.113.10;proto=https',
+        },
+      });
+      const p2 = await fetch(`${proxyUrl}/api/me`, {
+        headers: { Forwarded: 'for=203.0.113.10;proto=https' },
+      });
+      const p3 = await fetch(`${proxyUrl}/api/me`, {
+        headers: { Forwarded: 'for=203.0.113.10;proto=https' },
+      });
+      const pOther = await fetch(`${proxyUrl}/api/me`, {
+        headers: { Forwarded: 'for=198.51.100.77;proto=https' },
+      });
+      assert.equal(p1.status, 401);
+      assert.equal(p2.status, 401);
+      assert.equal(p3.status, 429);
+      assert.equal(pOther.status, 401);
+
+      const directApp = createApiApp({ trustProxy: false, generalRateLimitMax: 2 });
+      const directUrl = await new Promise<string>((resolve) => {
+        directServer = directApp.listen(0, '127.0.0.1', () => {
+          const addr = directServer!.address();
+          assert.ok(addr && typeof addr === 'object');
+          resolve(`http://127.0.0.1:${addr.port}`);
+        });
+      });
+
+      // Spoofing different X-Forwarded-For / Forwarded values cannot bypass rate limiting when trustProxy=false
+      const d1 = await fetch(`${directUrl}/api/me`, {
+        headers: { 'X-Forwarded-For': '203.0.113.1', Forwarded: 'for=203.0.113.1' },
+      });
+      const d2 = await fetch(`${directUrl}/api/me`, {
+        headers: { 'X-Forwarded-For': '203.0.113.2', Forwarded: 'for=203.0.113.2' },
+      });
+      const d3 = await fetch(`${directUrl}/api/me`, {
+        headers: { 'X-Forwarded-For': '203.0.113.3', Forwarded: 'for=203.0.113.3' },
+      });
+      assert.equal(d1.status, 401);
+      assert.equal(d2.status, 401);
+      assert.equal(d3.status, 429);
+      assert.equal(rateLimitErrors.length, 0);
+    } finally {
+      console.error = originalConsoleError;
+      if (proxyServer) {
+        await new Promise<void>((resolve) => proxyServer!.close(() => resolve()));
+      }
+      if (directServer) {
+        await new Promise<void>((resolve) => directServer!.close(() => resolve()));
+      }
     }
   });
 
@@ -6033,11 +6154,13 @@ describe('Coco Smart Store — Production Hardening Suite (Isolated Schema)', ()
       BACKUP_MUTATION: 904217,
       SCHEDULED_BACKUP: 904218,
       LAST_ACTIVE_ADMIN: 904219,
+      CASH_CLOSING: 904220,
     });
     assert.equal(ADMIN_BOOTSTRAP_LOCK_KEY, 904215);
     assert.equal(BACKUP_MUTATION_LOCK_KEY, 904217);
     assert.equal(SCHEDULED_BACKUP_LOCK_KEY, 904218);
     assert.equal(LAST_ACTIVE_ADMIN_LOCK_KEY, 904219);
+    assert.equal(CASH_CLOSING_LOCK_KEY, 904220);
     const keyValues = Object.values(ADVISORY_LOCK_KEYS);
     assert.equal(new Set(keyValues).size, keyValues.length, 'All advisory lock keys must be unique');
     assert.equal(keyValues.includes(904216 as never), false, 'Legacy colliding lock key 904216 must stay retired');
@@ -6348,9 +6471,2441 @@ describe('Coco Smart Store — Production Hardening Suite (Isolated Schema)', ()
       ]);
     }
   });
+
+  test('37. Regression: Supabase /rest/v1/ URL suffix PGRST125 ("Invalid path specified in request URL") & bucket normalization', async () => {
+    const cloudBucketName = 'coco-smart-store-backups';
+    const cloudObjects = new Map<string, { buffer: Buffer; createdAt: string }>();
+
+    // Simulate PostgREST PGRST125 behavior when Storage requests accidentally hit /rest/v1/*
+    const gatewayServer = http.createServer((req, res) => {
+      const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+      const pathname = urlObj.pathname;
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const bodyBuf = Buffer.concat(chunks);
+
+        if (pathname.startsWith('/rest/v1')) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              code: 'PGRST125',
+              details: null,
+              hint: null,
+              message: 'Invalid path specified in request URL',
+            })
+          );
+          return;
+        }
+
+        if (req.method === 'GET' && pathname === `/storage/v1/bucket/${cloudBucketName}`) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: cloudBucketName, name: cloudBucketName, public: false }));
+          return;
+        }
+
+        if (req.method === 'POST' && pathname === `/storage/v1/object/list/${cloudBucketName}`) {
+          const parsed = JSON.parse(bodyBuf.toString('utf8') || '{}') as { search?: string };
+          const search = parsed.search || '';
+          const items = [...cloudObjects.entries()]
+            .filter(([name]) => (!search ? true : name.includes(search)))
+            .map(([name, entry]) => ({
+              name,
+              id: name,
+              created_at: entry.createdAt,
+              updated_at: entry.createdAt,
+              metadata: { size: entry.buffer.byteLength, mimetype: 'application/json' },
+            }));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(items));
+          return;
+        }
+
+        if (req.method === 'DELETE' && pathname === `/storage/v1/object/${cloudBucketName}`) {
+          const parsed = JSON.parse(bodyBuf.toString('utf8') || '{}') as { prefixes?: string[] };
+          const removed = (parsed.prefixes ?? [])
+            .filter((k) => cloudObjects.delete(k))
+            .map((name) => ({ name }));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(removed));
+          return;
+        }
+
+        const objPrefix = `/storage/v1/object/${cloudBucketName}/`;
+        if (req.method === 'POST' && pathname.startsWith(objPrefix)) {
+          const objectName = decodeURIComponent(pathname.slice(objPrefix.length));
+          cloudObjects.set(objectName, {
+            buffer: bodyBuf,
+            createdAt: new Date().toISOString(),
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Key: `${cloudBucketName}/${objectName}` }));
+          return;
+        }
+
+        if (req.method === 'GET' && pathname.startsWith(objPrefix)) {
+          const objectName = decodeURIComponent(pathname.slice(objPrefix.length));
+          const found = cloudObjects.get(objectName);
+          if (!found) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'not_found', message: 'Object not found' }));
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Content-Length': String(found.buffer.byteLength),
+          });
+          res.end(found.buffer);
+          return;
+        }
+
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Not found' }));
+      });
+    });
+
+    await new Promise<void>((resolve) => gatewayServer.listen(0, '127.0.0.1', resolve));
+    const addr = gatewayServer.address();
+    const baseMockUrl = addr && typeof addr === 'object' ? `http://127.0.0.1:${addr.port}` : '';
+
+    const prevUrl = process.env['SUPABASE_URL'];
+    const prevKey = process.env['SUPABASE_SECRET_KEY'];
+    const prevBucket = process.env['SUPABASE_BACKUP_BUCKET'];
+
+    try {
+      const secretKey = 'sb_secret_regression_pgrst125';
+
+      // 1. Reproduce root cause: passing raw SUPABASE_URL with /rest/v1/ directly to createClient fails with PGRST125
+      const rawClient = createClient(`${baseMockUrl}/rest/v1/`, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+      });
+      const rawBucketRes = await rawClient.storage.getBucket(cloudBucketName);
+      assert.ok(rawBucketRes.error);
+      assert.match(rawBucketRes.error.message, /Invalid path specified in request URL/i);
+
+      // 2. Application helpers normalize /rest/v1/, /storage/v1/, and outer slashes in bucket name
+      for (const rawUrlVariant of [
+        `${baseMockUrl}/rest/v1/`,
+        `${baseMockUrl}/rest/v1`,
+        `${baseMockUrl}/storage/v1/`,
+        `${baseMockUrl}/storage/v1/s3`,
+      ]) {
+        process.env['SUPABASE_URL'] = rawUrlVariant;
+        process.env['SUPABASE_SECRET_KEY'] = secretKey;
+        process.env['SUPABASE_BACKUP_BUCKET'] = `/${cloudBucketName}/`;
+        resetSupabaseBackupClient();
+
+        const conn = await checkSupabaseBackupConnectionWithObjects();
+        assert.equal(conn.cloudStatus.connected, true);
+        assert.equal(conn.cloudStatus.isPrivate, true);
+        assert.equal(conn.cloudStatus.bucket, cloudBucketName);
+
+        const fileName = `coco-backup-2026-12-18T00-00-00-000Z-${crypto.randomBytes(3).toString('hex')}.json`;
+        const payloadBuf = Buffer.from(JSON.stringify({ version: 3, variant: rawUrlVariant }), 'utf8');
+        const sha256 = crypto.createHash('sha256').update(payloadBuf).digest('hex');
+
+        const uploadRes = await uploadBackupToSupabase(fileName, payloadBuf, sha256);
+        assert.equal(uploadRes.verified, true);
+        assert.equal(uploadRes.checksumVerified, true);
+        assert.equal(uploadRes.bucket, cloudBucketName);
+
+        const listed = await listSupabaseBackups();
+        assert.ok(listed.some((item) => item.fileName === fileName));
+
+        const downloaded = await downloadBackupFromSupabase(fileName);
+        assert.equal(crypto.createHash('sha256').update(downloaded).digest('hex'), sha256);
+
+        const deletedCount = await deleteBackupsFromSupabase([fileName]);
+        assert.equal(deletedCount, 1);
+      }
+
+      // 3. Invalid bucket names with internal path separators fail closed cleanly
+      assert.deepEqual(normalizeSupabaseBucketName(` /${cloudBucketName}/ `), {
+        bucket: cloudBucketName,
+        valid: true,
+      });
+      assert.deepEqual(normalizeSupabaseBucketName('nested/bucket'), {
+        bucket: 'nested/bucket',
+        valid: false,
+      });
+      process.env['SUPABASE_URL'] = `${baseMockUrl}/rest/v1/`;
+      process.env['SUPABASE_BACKUP_BUCKET'] = 'nested/bucket';
+      resetSupabaseBackupClient();
+      const badBucketStatus = await checkSupabaseBackupConnectionWithObjects();
+      assert.equal(badBucketStatus.cloudStatus.connected, false);
+      assert.equal(badBucketStatus.cloudStatus.status, 'error');
+      assert.equal(badBucketStatus.cloudStatus.isPrivate, null);
+    } finally {
+      if (prevUrl === undefined) delete process.env['SUPABASE_URL'];
+      else process.env['SUPABASE_URL'] = prevUrl;
+      if (prevKey === undefined) delete process.env['SUPABASE_SECRET_KEY'];
+      else process.env['SUPABASE_SECRET_KEY'] = prevKey;
+      if (prevBucket === undefined) delete process.env['SUPABASE_BACKUP_BUCKET'];
+      else process.env['SUPABASE_BACKUP_BUCKET'] = prevBucket;
+      resetSupabaseBackupClient();
+      await new Promise<void>((resolve) => gatewayServer.close(() => resolve()));
+    }
+  });
+
+  test('38. Staging Safety Controls: DISABLE_SCHEDULED_BACKUPS & DISABLE_BACKUP_PRUNING skip background jobs, recovery & pruning', async () => {
+    const prevSchedFlag = process.env['DISABLE_SCHEDULED_BACKUPS'];
+    const prevPruneFlag = process.env['DISABLE_BACKUP_PRUNING'];
+    const prevBackupDir = process.env['BACKUP_DIR'];
+
+    const tempBackupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'coco-staging-flags-'));
+    process.env['BACKUP_DIR'] = tempBackupDir;
+
+    const priorLogs = await db.select().from(backupLogs);
+    const localFilesToClean: string[] = [];
+
+    const expiredFileName = 'coco-backup-2020-01-01T00-00-00-000Z-stagekeep.json';
+    const expiredFilePath = resolveSafeBackupPath(expiredFileName);
+    const pendingFileName = 'coco-backup-2020-01-02T00-00-00-000Z-stagepend.json';
+    const pendingFilePath = resolveSafeBackupPath(pendingFileName);
+
+    await fs.mkdir(getBackupDir(), { recursive: true });
+    const dummyContent = Buffer.from(JSON.stringify({ version: 3, dummy: true }), 'utf8');
+    await fs.writeFile(expiredFilePath, dummyContent);
+    await fs.writeFile(pendingFilePath, dummyContent);
+    const oldTime = new Date('2020-01-01T00:00:00.000Z');
+    await fs.utimes(expiredFilePath, oldTime, oldTime);
+    await fs.utimes(pendingFilePath, oldTime, oldTime);
+    localFilesToClean.push(expiredFileName, pendingFileName);
+
+    await db.delete(backupLogs);
+    const [expiredRow] = await db
+      .insert(backupLogs)
+      .values({
+        backupType: 'manual',
+        status: 'failed',
+        fileName: expiredFileName,
+        checksumSha256: '',
+        sizeBytes: dummyContent.byteLength,
+        rowCounts: '{}',
+        retentionDays: 90,
+        errorMessage: 'synthetic expired test row',
+        deletionState: '',
+        createdAt: new Date('2020-01-01T00:00:00.000Z'),
+      })
+      .returning();
+    const [pendingRow] = await db
+      .insert(backupLogs)
+      .values({
+        backupType: 'manual',
+        status: 'delete_partial',
+        fileName: pendingFileName,
+        checksumSha256: '',
+        sizeBytes: dummyContent.byteLength,
+        rowCounts: '{}',
+        retentionDays: 90,
+        errorMessage: 'synthetic partial delete row',
+        deletionState: JSON.stringify({
+          version: 1,
+          previousStatus: 'failed',
+          localPending: true,
+          localDeleted: false,
+          cloudPending: false,
+          cloudDeleted: false,
+          triggeredByUserId: null,
+          triggeredByEmail: 'test',
+          initiatedAt: '2020-01-02T00:00:00.000Z',
+          updatedAt: '2020-01-02T00:00:00.000Z',
+        }),
+        createdAt: new Date('2020-01-02T00:00:00.000Z'),
+      })
+      .returning();
+
+    try {
+      // 1. Default behavior (absent / false) leaves scheduled loop & pruning enabled
+      delete process.env['DISABLE_SCHEDULED_BACKUPS'];
+      delete process.env['DISABLE_BACKUP_PRUNING'];
+      assert.equal(isScheduledBackupsDisabled(), false);
+      assert.equal(isBackupPruningDisabled(), false);
+
+      let starterCalls = 0;
+      assert.equal(maybeStartScheduledBackupLoop(() => { starterCalls += 1; }), true);
+      assert.equal(starterCalls, 1);
+
+      process.env['DISABLE_SCHEDULED_BACKUPS'] = 'false';
+      process.env['DISABLE_BACKUP_PRUNING'] = 'false';
+      assert.equal(isScheduledBackupsDisabled(), false);
+      assert.equal(isBackupPruningDisabled(), false);
+      assert.equal(maybeStartScheduledBackupLoop(() => { starterCalls += 1; }), true);
+      assert.equal(starterCalls, 2);
+
+      // 2. DISABLE_SCHEDULED_BACKUPS=true prevents scheduled loop AND startup deletion recovery
+      process.env['DISABLE_SCHEDULED_BACKUPS'] = 'true';
+      assert.equal(isScheduledBackupsDisabled(), true);
+      assert.equal(maybeStartScheduledBackupLoop(() => { starterCalls += 1; }), false);
+      assert.equal(starterCalls, 2);
+
+      const timer = startScheduledBackupLoop({ allowInTest: true, intervalMs: 50 });
+      assert.equal(timer, null);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      // Confirm case/whitespace tolerance too
+      process.env['DISABLE_SCHEDULED_BACKUPS'] = ' TRUE ';
+      assert.equal(isScheduledBackupsDisabled(), true);
+      assert.equal(startScheduledBackupLoop({ allowInTest: true }), null);
+
+      const logsAfterDisabledStart = await db.select().from(backupLogs);
+      assert.equal(logsAfterDisabledStart.length, 2);
+      const pendingAfterStart = logsAfterDisabledStart.find((r) => r.id === pendingRow.id);
+      assert.equal(pendingAfterStart?.status, 'delete_partial');
+      assert.ok((await fs.stat(pendingFilePath)).size > 0);
+
+      // 3. DISABLE_BACKUP_PRUNING=true skips retention pruning on direct call AND during backup creation
+      process.env['DISABLE_BACKUP_PRUNING'] = 'true';
+      assert.equal(isBackupPruningDisabled(), true);
+
+      let localDeleteHookCalls = 0;
+      let cloudDeleteHookCalls = 0;
+      const skippedPrune = await pruneExpiredBackupsDetailed(
+        90,
+        undefined,
+        [],
+        {
+          prefetchedCloudObjects: [
+            {
+              fileName: 'coco-backup-2020-01-03T00-00-00-000Z-cloudstale.json',
+              sizeBytes: 123,
+              createdAt: '2020-01-03T00:00:00.000Z',
+              updatedAt: '2020-01-03T00:00:00.000Z',
+            },
+          ],
+          hooks: {
+            forceCloudConfigured: true,
+            deleteLocal: async () => {
+              localDeleteHookCalls += 1;
+              return true;
+            },
+            deleteCloud: async () => {
+              cloudDeleteHookCalls += 1;
+              return 1;
+            },
+          },
+        }
+      );
+      assert.deepEqual(skippedPrune, {
+        localPruned: 0,
+        cloudPruned: 0,
+        totalPruned: 0,
+        prunedBackupIds: [],
+        failedCount: 0,
+        partialBackupIds: [],
+        errors: [],
+      });
+      assert.equal(localDeleteHookCalls, 0);
+      assert.equal(cloudDeleteHookCalls, 0);
+
+      // Creating a backup with DISABLE_BACKUP_PRUNING=true still succeeds & preserves integrity without pruning expired/pending rows
+      const createdWhilePruneOff = await createDatabaseBackup({
+        backupType: 'manual',
+        triggeredByEmail: 'staging-flag-test',
+      });
+      localFilesToClean.push(createdWhilePruneOff.backupLog.fileName);
+      createdBackupFiles.push(createdWhilePruneOff.backupLog.fileName);
+      assert.equal(createdWhilePruneOff.backupLog.status, 'success');
+      assert.ok(createdWhilePruneOff.checksumSha256);
+
+      const [expiredStillPresent] = await db
+        .select()
+        .from(backupLogs)
+        .where(eq(backupLogs.id, expiredRow.id));
+      const [pendingStillPresent] = await db
+        .select()
+        .from(backupLogs)
+        .where(eq(backupLogs.id, pendingRow.id));
+      assert.equal(expiredStillPresent?.status, 'failed');
+      assert.equal(pendingStillPresent?.status, 'delete_partial');
+      assert.ok((await fs.stat(expiredFilePath)).size > 0);
+      assert.ok((await fs.stat(pendingFilePath)).size > 0);
+
+      // 4. Re-enabling pruning (false) restores normal pruning behavior for the expired/pending synthetic rows
+      process.env['DISABLE_BACKUP_PRUNING'] = 'false';
+      assert.equal(isBackupPruningDisabled(), false);
+      const normalPrune = await pruneExpiredBackupsDetailed(90);
+      assert.ok(normalPrune.localPruned >= 2);
+      assert.ok(normalPrune.prunedBackupIds.includes(expiredRow.id));
+      assert.ok(normalPrune.prunedBackupIds.includes(pendingRow.id));
+      const [newBackupStillExists] = await db
+        .select()
+        .from(backupLogs)
+        .where(eq(backupLogs.id, createdWhilePruneOff.backupLog.id));
+      assert.equal(newBackupStillExists?.status, 'success');
+    } finally {
+      stopScheduledBackupLoop();
+      if (prevSchedFlag === undefined) delete process.env['DISABLE_SCHEDULED_BACKUPS'];
+      else process.env['DISABLE_SCHEDULED_BACKUPS'] = prevSchedFlag;
+      if (prevPruneFlag === undefined) delete process.env['DISABLE_BACKUP_PRUNING'];
+      else process.env['DISABLE_BACKUP_PRUNING'] = prevPruneFlag;
+
+      for (const file of localFilesToClean) {
+        await fs.unlink(resolveSafeBackupPath(file)).catch(() => undefined);
+      }
+      if (prevBackupDir === undefined) delete process.env['BACKUP_DIR'];
+      else process.env['BACKUP_DIR'] = prevBackupDir;
+      await fs.rm(tempBackupDir, { recursive: true, force: true }).catch(() => undefined);
+      await db.delete(backupLogs);
+      if (priorLogs.length > 0) {
+        await db.insert(backupLogs).values(priorLogs);
+      }
+    }
+  });
+
+  test('39. Batch 1: Negative Udhaar Adjustment Editing Preserves Signed Semantics & Validation', async () => {
+    const custRes = await api('/api/customers', {
+      method: 'POST',
+      token: 'token-admin',
+      body: {
+        fullName: 'Batch1 Adj Customer',
+        mobile: '9876500111',
+        address: 'Market Lane',
+        openingBalance: 1000,
+      },
+    });
+    assert.equal(custRes.status, 201);
+    const adjCustomerId = custRes.json.customer.id as number;
+
+    // Seed a positive credit_sale (₹200) and a negative adjustment reversal (-₹200) like a voided credit bill
+    const saleTxRes = await api(`/api/customers/${adjCustomerId}/transactions`, {
+      method: 'POST',
+      token: 'token-admin',
+      body: { transactionType: 'credit_sale', amount: 200, description: 'Credit bill test' },
+    });
+    assert.equal(saleTxRes.status, 201);
+    const creditSaleTxId = saleTxRes.json.transaction.id as number;
+
+    const [negAdj] = await db
+      .insert(creditTransactions)
+      .values({
+        customerId: adjCustomerId,
+        transactionType: 'adjustment',
+        amount: '-200.00',
+        paymentMode: 'na',
+        description: 'Reversal of voided credit bill',
+        createdByUserId: 1,
+      })
+      .returning();
+
+    await db
+      .update(customers)
+      .set({ totalCredit: '0.00', outstandingBalance: '1000.00' })
+      .where(eq(customers.id, adjCustomerId));
+
+    // Editing legitimate negative adjustment to another negative amount MUST succeed and recalculate balance
+    const editNegOk = await api(`/api/customers/${adjCustomerId}/transactions/${negAdj.id}`, {
+      method: 'PUT',
+      token: 'token-admin',
+      body: {
+        amount: -350,
+        description: 'Corrected reversal amount',
+        editedReason: 'Matched revised credit note',
+      },
+    });
+    assert.equal(editNegOk.status, 200);
+    assert.equal(editNegOk.json.transaction.amount, -350);
+    assert.equal(editNegOk.json.transaction.previousAmount, -200);
+    assert.equal(editNegOk.json.customer.outstandingBalance, 850);
+
+    // Zero adjustment amount MUST be rejected
+    const editZero = await api(`/api/customers/${adjCustomerId}/transactions/${negAdj.id}`, {
+      method: 'PUT',
+      token: 'token-admin',
+      body: { amount: 0, editedReason: 'Trying zero' },
+    });
+    assert.equal(editZero.status, 400);
+
+    // Non-adjustment transactions MUST remain positive-only
+    const editSaleNeg = await api(`/api/customers/${adjCustomerId}/transactions/${creditSaleTxId}`, {
+      method: 'PUT',
+      token: 'token-admin',
+      body: { amount: -50, editedReason: 'Invalid negative sale edit' },
+    });
+    assert.equal(editSaleNeg.status, 400);
+
+    // Adjustment pushing outstanding below zero MUST fail and roll back
+    const editTooNeg = await api(`/api/customers/${adjCustomerId}/transactions/${negAdj.id}`, {
+      method: 'PUT',
+      token: 'token-admin',
+      body: { amount: -1500, editedReason: 'Over-reversal test' },
+    });
+    assert.equal(editTooNeg.status, 400);
+
+    const checkLedger = await api(`/api/customers/${adjCustomerId}`, { token: 'token-admin' });
+    assert.equal(checkLedger.status, 200);
+    assert.equal(checkLedger.json.customer.outstandingBalance, 850);
+  });
+
+  test('40. Batch 1: GET /api/customers Returns Global Backend Udhaar Aggregate Across All Pages & Filters', async () => {
+    const [inactiveCust] = await db
+      .insert(customers)
+      .values({
+        fullName: 'Inactive Excluded Customer',
+        mobile: '9876500199',
+        openingBalance: '9999.00',
+        totalCredit: '0.00',
+        totalPaid: '0.00',
+        outstandingBalance: '9999.00',
+        isActive: false,
+      })
+      .returning();
+
+    try {
+      const [aggRow] = await db
+        .select({
+          totalCustomers: sql<number>`COUNT(*)::int`,
+          totalOutstandingUdhaar: sql<string>`COALESCE(SUM(GREATEST(0, ${customers.outstandingBalance})), 0)`,
+        })
+        .from(customers)
+        .where(eq(customers.isActive, true));
+
+      const expectedCount = Number(aggRow.totalCustomers);
+      const expectedTotal = Math.round(Number(aggRow.totalOutstandingUdhaar) * 100) / 100;
+      assert.ok(expectedCount >= 2);
+
+      // Page 1 with pageSize=1 must still return the global aggregate across ALL active customers
+      const page1 = await api('/api/customers?page=1&pageSize=1', { token: 'token-admin' });
+      assert.equal(page1.status, 200);
+      assert.equal(page1.json.customers.length, 1);
+      assert.deepEqual(page1.json.summary, {
+        totalCustomers: expectedCount,
+        totalOutstandingUdhaar: expectedTotal,
+      });
+      assert.ok(
+        page1.json.summary.totalOutstandingUdhaar > page1.json.customers[0].outstandingBalance,
+        'Global Udhaar total must exceed a single-customer page'
+      );
+
+      // Filtered query (zero matches) must preserve global active-customer KPI summary
+      const noMatch = await api('/api/customers?q=__no_such_customer__&page=1&pageSize=1', {
+        token: 'token-admin',
+      });
+      assert.equal(noMatch.status, 200);
+      assert.equal(noMatch.json.customers.length, 0);
+      assert.deepEqual(noMatch.json.summary, {
+        totalCustomers: expectedCount,
+        totalOutstandingUdhaar: expectedTotal,
+      });
+    } finally {
+      await db.delete(customers).where(eq(customers.id, inactiveCust.id));
+    }
+  });
+
+  test('41. Batch 1: Cash Closing Concurrency Lock, Closed-Day Non-Admin Overwrite Block & Admin Audit Trail', async () => {
+    assert.equal(CASH_CLOSING_LOCK_KEY, 904220);
+
+    // Ensure token-staff-full is active with canViewReports: true for this test
+    const prevStaffRows = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, 'manager@cocoshop.in'))
+      .limit(1);
+    const prevStaff = prevStaffRows[0];
+    assert.ok(prevStaff);
+
+    await db
+      .update(users)
+      .set({
+        isActive: true,
+        role: 'staff',
+        permissions: JSON.stringify({
+          canViewReports: true,
+          canCreateBills: false,
+          canViewDashboard: true,
+          canViewProducts: false,
+          canManageProducts: false,
+          canViewCustomers: false,
+          canManageCustomers: false,
+          canRecordUdhaarPayments: false,
+          canManagePurchases: false,
+          canManageExpenses: false,
+          canManageReminders: false,
+          canEditTransactions: false,
+          canCancelBills: false,
+        }),
+      })
+      .where(eq(users.id, prevStaff.id));
+
+    const testClosingDate = '2026-10-15';
+    await db.delete(dailyCashClosings).where(eq(dailyCashClosings.closingDate, testClosingDate));
+
+    try {
+      // 1. Concurrent submissions from staff & admin for an unclosed day serialize cleanly via advisory lock
+      const [c1, c2] = await Promise.all([
+        api('/api/reports/cash-closing', {
+          method: 'POST',
+          token: 'token-staff-full',
+          body: { closingDate: testClosingDate, countedCash: 500, notes: 'Staff concurrent close' },
+        }),
+        api('/api/reports/cash-closing', {
+          method: 'POST',
+          token: 'token-admin',
+          body: { closingDate: testClosingDate, countedCash: 600, notes: 'Admin concurrent close' },
+        }),
+      ]);
+
+      // Either staff won first (201) and admin updated (200), OR admin won first (201) and staff was rejected (409)
+      const outcomes = [
+        { role: 'staff', status: c1.status },
+        { role: 'admin', status: c2.status },
+      ];
+      assert.ok(
+        (c1.status === 201 && c2.status === 200) || (c2.status === 201 && c1.status === 409),
+        `Unexpected concurrent outcomes: ${JSON.stringify(outcomes)}`
+      );
+
+      const rowsAfterRace = await db
+        .select()
+        .from(dailyCashClosings)
+        .where(eq(dailyCashClosings.closingDate, testClosingDate));
+      assert.equal(rowsAfterRace.length, 1);
+      const lockedRow = rowsAfterRace[0];
+      assert.equal(Number(lockedRow.countedCash), 600);
+
+      // 2. Subsequent non-admin staff attempt to overwrite the closed day MUST fail with 409 and preserve existing row
+      const staffOverwrite = await api('/api/reports/cash-closing', {
+        method: 'POST',
+        token: 'token-staff-full',
+        body: { closingDate: testClosingDate, countedCash: 100, notes: 'Unauthorized overwrite' },
+      });
+      assert.equal(staffOverwrite.status, 409);
+      assert.equal(staffOverwrite.json.code, 'CASH_CLOSING_ALREADY_CLOSED');
+
+      const [stillLocked] = await db
+        .select()
+        .from(dailyCashClosings)
+        .where(eq(dailyCashClosings.closingDate, testClosingDate));
+      assert.equal(Number(stillLocked.countedCash), 600);
+      assert.equal(stillLocked.notes, 'Admin concurrent close');
+
+      // 3. Admin CAN update the closed day and oldValues are preserved in audit_logs
+      const adminUpdate = await api('/api/reports/cash-closing', {
+        method: 'POST',
+        token: 'token-admin',
+        body: { closingDate: testClosingDate, countedCash: 650, notes: 'Admin recount verified' },
+      });
+      assert.equal(adminUpdate.status, 200);
+      assert.equal(Number(adminUpdate.json.closing.countedCash), 650);
+
+      const [auditEntry] = await db
+        .select()
+        .from(auditLogs)
+        .where(
+          and(
+            eq(auditLogs.action, 'UPDATE_DAILY_CASH_CLOSING'),
+            eq(auditLogs.entityId, String(stillLocked.id))
+          )
+        )
+        .orderBy(desc(auditLogs.id))
+        .limit(1);
+      assert.ok(auditEntry);
+      const oldVals = JSON.parse(auditEntry.oldValues || '{}') as Record<string, unknown>;
+      const newVals = JSON.parse(auditEntry.newValues || '{}') as Record<string, unknown>;
+      assert.equal(oldVals['countedCash'], 600);
+      assert.equal(newVals['countedCash'], 650);
+
+      // 4. SSR check: DailyCashClosingPanel shows locked Admin-Only state for staff on a closed day
+      const React = await import('react');
+      const { renderToStaticMarkup } = await import('react-dom/server');
+      const { DailyCashClosingPanel } = await import('../src/pages/ReportsPage.tsx');
+      const staffHtml = renderToStaticMarkup(
+        React.createElement(DailyCashClosingPanel, {
+          closingDate: testClosingDate,
+          onChangeClosingDate: () => {},
+          closingData: {
+            date: testClosingDate,
+            summary: {
+              cashSales: 0,
+              upiSales: 0,
+              udhaarCashCollected: 0,
+              udhaarUpiCollected: 0,
+              cashRefunds: 0,
+              upiRefunds: 0,
+              cashExpenses: 0,
+              cashSupplierPayments: 0,
+              expectedCash: 0,
+              expectedUpi: 0,
+            },
+            existingClosing: {
+              id: stillLocked.id,
+              closingDate: testClosingDate,
+              cashSales: 0,
+              udhaarCashCollected: 0,
+              cashRefunds: 0,
+              upiRefunds: 0,
+              cashExpenses: 0,
+              cashSupplierPayments: 0,
+              expectedCash: 0,
+              countedCash: 650,
+              variance: 650,
+              expectedUpi: 0,
+              notes: 'Admin recount verified',
+              closedAt: new Date().toISOString(),
+            },
+            history: [],
+          },
+          countedCash: '650',
+          onChangeCountedCash: () => {},
+          closingNotes: 'Admin recount verified',
+          onChangeClosingNotes: () => {},
+          savingClosing: false,
+          closingMsg: '',
+          onSaveClosing: () => {},
+          userRole: 'staff',
+        })
+      );
+      assert.ok(staffHtml.includes('Day Already Closed (Admin Only)'));
+      assert.ok(staffHtml.includes('disabled=""'));
+    } finally {
+      await db.delete(dailyCashClosings).where(eq(dailyCashClosings.closingDate, testClosingDate));
+      await db
+        .update(users)
+        .set({
+          isActive: prevStaff.isActive,
+          role: prevStaff.role,
+          permissions: prevStaff.permissions,
+        })
+        .where(eq(users.id, prevStaff.id));
+    }
+  });
+
+  test('42. Batch 1: Restore Holds BACKUP_MUTATION_LOCK_KEY Continuously Across Safety Backup, TRUNCATE & Insert, and Releases Lock on Failure', async () => {
+    const prevBackupDir = process.env['BACKUP_DIR'];
+    const tempBackupDir = await fs.mkdtemp(path.join(os.tmpdir(), 'coco-restore-lock-test-'));
+    process.env['BACKUP_DIR'] = tempBackupDir;
+    const localFilesToClean: string[] = [];
+
+    // Record every query issued on the pool's locked client to prove exact lock lifecycle
+    // (works cleanly on single-connection PGlitePool without self-deadlocking the test mutex).
+    const origConnect = pool.connect.bind(pool);
+    const traceEvents: string[] = [];
+    let tracing = false;
+    (pool as unknown as { connect: typeof pool.connect }).connect = (async () => {
+      const client = await origConnect();
+      if (!tracing) return client;
+      const origQuery = client.query.bind(client);
+      return new Proxy(client, {
+        get(target, prop, receiver) {
+          if (prop === 'query') {
+            return async (q: unknown, p?: unknown[]) => {
+              const text = typeof q === 'string' ? q : String((q as { text?: string })?.text ?? '');
+              if (text.includes(`pg_advisory_lock(${BACKUP_MUTATION_LOCK_KEY})`)) {
+                traceEvents.push('LOCK');
+              } else if (text.includes(`pg_advisory_unlock(${BACKUP_MUTATION_LOCK_KEY})`)) {
+                traceEvents.push('UNLOCK');
+              } else if (text.startsWith('TRUNCATE TABLE')) {
+                traceEvents.push('TRUNCATE');
+              } else if (text === 'COMMIT' && traceEvents.includes('TRUNCATE')) {
+                traceEvents.push('RESTORE_COMMIT');
+              } else if (text === 'ROLLBACK' && traceEvents.includes('TRUNCATE')) {
+                traceEvents.push('RESTORE_ROLLBACK');
+              } else if (text.includes('RESTORE_DATABASE_BACKUP')) {
+                traceEvents.push('AUDIT_RESTORE');
+              }
+              return origQuery(q as never, p as never);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    }) as typeof pool.connect;
+
+    try {
+      const candidate = await createDatabaseBackup({
+        backupType: 'manual',
+        triggeredByEmail: 'restore-lock-test',
+        targetPool: pool,
+      });
+      localFilesToClean.push(candidate.backupLog.fileName);
+      createdBackupFiles.push(candidate.backupLog.fileName);
+
+      // 1. Successful restore: single LOCK -> safety backup -> TRUNCATE -> beforeCommit -> COMMIT -> UNLOCK
+      traceEvents.length = 0;
+      tracing = true;
+      const restored = await restoreDatabaseFromBackupById({
+        backupId: candidate.backupLog.id,
+        confirmFileName: candidate.backupLog.fileName,
+        triggeredByUserId: 1,
+        triggeredByEmail: 'owner@cocoshop.in',
+        targetPool: pool,
+        targetSchema: TEST_SCHEMA,
+        hooks: {
+          afterLockAcquired: () => {
+            traceEvents.push('HOOK:afterLockAcquired');
+          },
+          beforeRestoreTruncate: () => {
+            traceEvents.push('HOOK:beforeRestoreTruncate');
+          },
+          beforeRestoreCommit: () => {
+            traceEvents.push('HOOK:beforeRestoreCommit');
+          },
+        },
+        safetyBackupHooks: {
+          beforeWriteOrDelete: () => {
+            traceEvents.push('HOOK:duringSafetyBackup');
+          },
+        },
+      });
+      tracing = false;
+      localFilesToClean.push(restored.safetyBackup.fileName);
+      createdBackupFiles.push(restored.safetyBackup.fileName);
+
+      assert.equal(restored.safetyBackup.backupType, 'safety');
+      // Exactly ONE lock acquisition and ONE unlock across the entire restore (no nested lock, no gap!)
+      assert.equal(traceEvents.filter((e) => e === 'LOCK').length, 1);
+      assert.equal(traceEvents.filter((e) => e === 'UNLOCK').length, 1);
+      assert.equal(traceEvents[0], 'LOCK');
+      assert.equal(traceEvents[traceEvents.length - 1], 'UNLOCK');
+      assert.ok(
+        traceEvents.indexOf('HOOK:afterLockAcquired') <
+          traceEvents.indexOf('HOOK:duringSafetyBackup')
+      );
+      assert.ok(
+        traceEvents.indexOf('HOOK:duringSafetyBackup') <
+          traceEvents.indexOf('HOOK:beforeRestoreTruncate')
+      );
+      assert.ok(
+        traceEvents.indexOf('HOOK:beforeRestoreTruncate') < traceEvents.indexOf('TRUNCATE')
+      );
+      assert.ok(
+        traceEvents.indexOf('TRUNCATE') < traceEvents.indexOf('HOOK:beforeRestoreCommit')
+      );
+      assert.ok(
+        traceEvents.indexOf('HOOK:beforeRestoreCommit') < traceEvents.indexOf('RESTORE_COMMIT')
+      );
+      assert.ok(
+        traceEvents.indexOf('RESTORE_COMMIT') < traceEvents.indexOf('UNLOCK')
+      );
+
+      // Audit log was persisted cleanly after restore commit
+      const [restoreAudit] = await db
+        .select()
+        .from(auditLogs)
+        .where(
+          and(
+            eq(auditLogs.action, 'RESTORE_DATABASE_BACKUP'),
+            eq(auditLogs.entityId, String(candidate.backupLog.id))
+          )
+        )
+        .orderBy(desc(auditLogs.id))
+        .limit(1);
+      assert.ok(restoreAudit);
+
+      // 2. Failing restore (throws after TRUNCATE + insert, before COMMIT):
+      //    transaction MUST roll back preserving existing rows, AND lock MUST be released cleanly
+      const productCountBeforeFail = (await db.select().from(products)).length;
+      const safetyIdsBeforeFail = new Set(
+        (await db.select().from(backupLogs).where(eq(backupLogs.backupType, 'safety'))).map(
+          (r) => r.id
+        )
+      );
+
+      traceEvents.length = 0;
+      tracing = true;
+      await assert.rejects(
+        () =>
+          restoreDatabaseFromBackupById({
+            backupId: candidate.backupLog.id,
+            confirmFileName: candidate.backupLog.fileName,
+            triggeredByUserId: 1,
+            triggeredByEmail: 'owner@cocoshop.in',
+            targetPool: pool,
+            targetSchema: TEST_SCHEMA,
+            hooks: {
+              beforeRestoreCommit: () => {
+                traceEvents.push('HOOK:beforeRestoreCommitFail');
+                throw new Error('Simulated failure before restore COMMIT');
+              },
+            },
+          }),
+        /Simulated failure before restore COMMIT/
+      );
+      tracing = false;
+
+      assert.equal(traceEvents.filter((e) => e === 'LOCK').length, 1);
+      assert.equal(traceEvents.filter((e) => e === 'UNLOCK').length, 1);
+      assert.equal(traceEvents[0], 'LOCK');
+      assert.equal(traceEvents[traceEvents.length - 1], 'UNLOCK');
+      assert.ok(traceEvents.includes('RESTORE_ROLLBACK'));
+      assert.equal((await db.select().from(products)).length, productCountBeforeFail);
+
+      // Lock must be immediately re-acquirable after restore failure
+      let reacquired = false;
+      await withCrossInstanceBackupLock(async () => {
+        reacquired = true;
+      }, pool);
+      assert.equal(reacquired, true);
+
+      // Track the safety backup created during the failed restore attempt for cleanup
+      const safetyAfterFail = await db
+        .select()
+        .from(backupLogs)
+        .where(eq(backupLogs.backupType, 'safety'));
+      for (const s of safetyAfterFail) {
+        if (!safetyIdsBeforeFail.has(s.id) && s.fileName) {
+          localFilesToClean.push(s.fileName);
+          createdBackupFiles.push(s.fileName);
+        }
+      }
+
+      // 3. Real multi-connection PostgreSQL check (when SQL_HOST is configured):
+      //    Verify an external connection cannot acquire BACKUP_MUTATION_LOCK_KEY while held across
+      //    a transaction and CAN immediately acquire it after both commit and rollback.
+      if (process.env['SQL_HOST'] && process.env['SQL_DB_NAME'] && process.env['SQL_USER']) {
+        const { Pool } = await import('pg');
+        const realPool = new Pool({
+          host: process.env['SQL_HOST'],
+          user: process.env['SQL_USER'],
+          password: process.env['SQL_PASSWORD'],
+          database: process.env['SQL_DB_NAME'],
+          max: 4,
+          connectionTimeoutMillis: 10000,
+        });
+        const checkPgLockAvailable = async () => {
+          const probe = await realPool.connect();
+          try {
+            const res = await probe.query<{ ok: boolean }>(
+              'SELECT pg_try_advisory_lock($1) AS ok',
+              [BACKUP_MUTATION_LOCK_KEY]
+            );
+            const got = Boolean(res.rows[0]?.ok);
+            if (got) {
+              await probe.query('SELECT pg_advisory_unlock($1)', [BACKUP_MUTATION_LOCK_KEY]);
+            }
+            return got;
+          } finally {
+            probe.release();
+          }
+        };
+        try {
+          await assert.rejects(
+            () =>
+              withCrossInstanceBackupLock(async (ctx) => {
+                assert.equal(await checkPgLockAvailable(), false);
+                await ctx.client.query('BEGIN');
+                assert.equal(await checkPgLockAvailable(), false);
+                await ctx.client.query('ROLLBACK');
+                throw new Error('simulated_pg_restore_abort');
+              }, realPool),
+            /simulated_pg_restore_abort/
+          );
+          assert.equal(await checkPgLockAvailable(), true);
+        } finally {
+          await realPool.end().catch(() => undefined);
+        }
+      }
+    } finally {
+      tracing = false;
+      (pool as unknown as { connect: typeof pool.connect }).connect = origConnect;
+      for (const file of localFilesToClean) {
+        await fs.unlink(resolveSafeBackupPath(file)).catch(() => undefined);
+      }
+      if (prevBackupDir === undefined) delete process.env['BACKUP_DIR'];
+      else process.env['BACKUP_DIR'] = prevBackupDir;
+      await fs.rm(tempBackupDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test('43. Batch 2: PostgreSQL Pool Config Defaults (max=5, idleTimeoutMillis=30000, connectionTimeoutMillis=10000, statement_timeout=30000) & Env Guard', async () => {
+    const {
+      DEFAULT_PG_CONNECTION_TIMEOUT_MS,
+      DEFAULT_PG_IDLE_TIMEOUT_MS,
+      DEFAULT_PG_POOL_MAX,
+      DEFAULT_PG_STATEMENT_TIMEOUT_MS,
+      buildPostgresPoolConfig,
+    } = await import('../src/db/index.ts');
+
+    const prevPoolMax = process.env['PG_POOL_MAX'];
+    try {
+      delete process.env['PG_POOL_MAX'];
+      assert.equal(DEFAULT_PG_POOL_MAX, 5);
+      assert.equal(DEFAULT_PG_IDLE_TIMEOUT_MS, 30_000);
+      assert.equal(DEFAULT_PG_CONNECTION_TIMEOUT_MS, 10_000);
+      assert.equal(DEFAULT_PG_STATEMENT_TIMEOUT_MS, 30_000);
+
+      const defaultCfg = buildPostgresPoolConfig({ pgSchema: '' });
+      assert.equal(defaultCfg.max, 5);
+      assert.equal(defaultCfg.idleTimeoutMillis, 30_000);
+      assert.equal(defaultCfg.connectionTimeoutMillis, 10_000);
+      assert.equal(defaultCfg.statement_timeout, 30_000);
+      assert.equal(defaultCfg.options, '-c TimeZone=UTC');
+
+      // Valid env override
+      process.env['PG_POOL_MAX'] = '7';
+      assert.equal(buildPostgresPoolConfig({ pgSchema: '' }).max, 7);
+
+      // Explicit override beats env
+      assert.equal(buildPostgresPoolConfig({ pgSchema: '', max: 3 }).max, 3);
+
+      // Out-of-range or invalid env values fall back safely to 5 (protecting Cloud SQL max_connections=50)
+      for (const badVal of ['0', '-2', '99', 'abc', '2.5']) {
+        process.env['PG_POOL_MAX'] = badVal;
+        assert.equal(
+          buildPostgresPoolConfig({ pgSchema: '' }).max,
+          5,
+          `Expected safe fallback for PG_POOL_MAX=${badVal}`
+        );
+      }
+
+      // With schema, UTC and search_path remain intact
+      delete process.env['PG_POOL_MAX'];
+      const schemaCfg = buildPostgresPoolConfig({ pgSchema: 'shop_schema' });
+      assert.equal(schemaCfg.options, '-c search_path=shop_schema -c TimeZone=UTC');
+      assert.equal(schemaCfg.max, 5);
+      assert.equal(schemaCfg.idleTimeoutMillis, 30_000);
+    } finally {
+      if (prevPoolMax === undefined) delete process.env['PG_POOL_MAX'];
+      else process.env['PG_POOL_MAX'] = prevPoolMax;
+    }
+  });
+
+  test('44. Batch 2: Graceful Shutdown Idempotency, In-Flight Drain, Pool Cleanup, Timeout Force-Close & Failure Exit Codes', async () => {
+    const quietLogger = { log: () => {}, error: () => {} };
+
+    // A. Duplicate concurrent SIGTERM + SIGINT signals execute shutdown strictly once in order
+    const events: string[] = [];
+    let exitCodes: number[] = [];
+    let stopCalls = 0;
+    let poolCloseCalls = 0;
+    let closeCalls = 0;
+
+    const fakeServer = {
+      close(cb?: (err?: Error) => void) {
+        closeCalls += 1;
+        events.push('server.close');
+        setTimeout(() => {
+          events.push('server.closed');
+          cb?.();
+        }, 25);
+        return this as unknown as Server;
+      },
+      closeIdleConnections() {
+        events.push('server.closeIdleConnections');
+      },
+      closeAllConnections() {
+        events.push('server.closeAllConnections');
+      },
+    };
+
+    const shutdown = createGracefulShutdownHandler({
+      server: fakeServer,
+      stopBackgroundTasks: () => {
+        stopCalls += 1;
+        events.push('stopBackgroundTasks');
+      },
+      closePool: async () => {
+        poolCloseCalls += 1;
+        events.push('closePool');
+      },
+      timeoutMs: 2_000,
+      exit: (code) => {
+        exitCodes.push(code);
+        events.push(`exit:${code}`);
+      },
+      logger: quietLogger,
+    });
+
+    const p1 = shutdown('SIGTERM');
+    const p2 = shutdown('SIGINT');
+    assert.strictEqual(p1, p2);
+    await Promise.all([p1, p2]);
+    // Calling again after completion must remain a no-op
+    await shutdown('SIGTERM');
+
+    assert.equal(stopCalls, 1);
+    assert.equal(closeCalls, 1);
+    assert.equal(poolCloseCalls, 1);
+    assert.deepEqual(exitCodes, [0]);
+    assert.deepEqual(events, [
+      'stopBackgroundTasks',
+      'server.close',
+      'server.closeIdleConnections',
+      'server.closed',
+      'closePool',
+      'exit:0',
+    ]);
+
+    // B. Real HTTP server drains an active in-flight request BEFORE closing pool
+    const realEvents: string[] = [];
+    let finishInFlight!: () => void;
+    const httpServer = http.createServer();
+    const inFlightStarted = new Promise<void>((resolve) => {
+      httpServer.on('request', (_req: http.IncomingMessage, res: http.ServerResponse) => {
+        realEvents.push('request:start');
+        resolve();
+        finishInFlight = () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        };
+      });
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = httpServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const url = `http://127.0.0.1:${addr.port}/slow`;
+
+    const realShutdown = createGracefulShutdownHandler({
+      server: httpServer,
+      stopBackgroundTasks: () => realEvents.push('stop'),
+      closePool: async () => {
+        realEvents.push('pool.end');
+      },
+      timeoutMs: 3_000,
+      exit: (code) => realEvents.push(`exit:${code}`),
+      logger: quietLogger,
+    });
+
+    const reqPromise = fetch(url).then(async (r) => ({ status: r.status, json: await r.json() }));
+    await inFlightStarted;
+    const drainPromise = realShutdown('SIGTERM');
+    await new Promise((r) => setTimeout(r, 30));
+    // Pool must NOT have been closed while request is still in-flight
+    assert.equal(realEvents.includes('pool.end'), false);
+    finishInFlight();
+    const reqRes = await reqPromise;
+    await drainPromise;
+
+    assert.equal(reqRes.status, 200);
+    assert.deepEqual(reqRes.json, { ok: true });
+    assert.deepEqual(realEvents, ['request:start', 'stop', 'pool.end', 'exit:0']);
+
+    // C. Hung connection triggers timeout force-close, still closes pool, and exits with code 1
+    const timeoutEvents: string[] = [];
+    const hungServer = {
+      close(_cb?: (err?: Error) => void) {
+        timeoutEvents.push('hung.close');
+        return this as unknown as Server;
+      },
+      closeIdleConnections() {
+        timeoutEvents.push('hung.closeIdle');
+      },
+      closeAllConnections() {
+        timeoutEvents.push('hung.closeAll');
+      },
+    };
+    const hungShutdown = createGracefulShutdownHandler({
+      server: hungServer,
+      stopBackgroundTasks: () => timeoutEvents.push('hung.stop'),
+      closePool: async () => {
+        timeoutEvents.push('hung.poolEnd');
+      },
+      timeoutMs: 40,
+      exit: (code) => timeoutEvents.push(`hung.exit:${code}`),
+      logger: quietLogger,
+    });
+    await hungShutdown('SIGTERM');
+    assert.deepEqual(timeoutEvents, [
+      'hung.stop',
+      'hung.close',
+      'hung.closeIdle',
+      'hung.closeAll',
+      'hung.poolEnd',
+      'hung.exit:1',
+    ]);
+
+    // D. Pool close error is handled safely and produces exit code 1 (no unhandled throw)
+    const poolErrExits: number[] = [];
+    const poolErrShutdown = createGracefulShutdownHandler({
+      server: {
+        close(cb?: (err?: Error) => void) {
+          cb?.();
+          return this as unknown as Server;
+        },
+      },
+      stopBackgroundTasks: () => {},
+      closePool: async () => {
+        throw new Error('simulated pool close error');
+      },
+      exit: (code) => poolErrExits.push(code),
+      logger: quietLogger,
+    });
+    await poolErrShutdown('SIGINT');
+    assert.deepEqual(poolErrExits, [1]);
+  });
+
+  test('45. Batch 2: Unknown /api/* Routes Return JSON 404 Without Breaking SPA Fallback, Auth or Error Middleware', async () => {
+    const spaApp = createApiApp({
+      generalRateLimitMax: 2000,
+      expensiveRateLimitMax: 200,
+      bootstrapRateLimitMax: 25,
+    });
+    // Mirror production SPA catch-all mounted AFTER createApiApp()
+    spaApp.get('/{*splat}', (_req, res) => {
+      res.status(200).type('html').send('<!doctype html><html><body>SPA</body></html>');
+    });
+
+    const spaServer = await new Promise<Server>((resolve) => {
+      const s = spaApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = spaServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const origin = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // Unknown /api/* routes across methods return JSON 404 (never HTML SPA fallback)
+      for (const [method, urlPath] of [
+        ['GET', '/api/does-not-exist'],
+        ['POST', '/api/unknown-action'],
+        ['DELETE', '/api/items/999'],
+        ['GET', '/api/customers/not-a-route/extra/path?token=never-echo'],
+      ] as const) {
+        const res = await fetch(`${origin}${urlPath}`, { method });
+        assert.equal(res.status, 404, `${method} ${urlPath} must return 404`);
+        assert.ok(
+          (res.headers.get('content-type') || '').includes('application/json'),
+          `${method} ${urlPath} must return JSON content-type`
+        );
+        const body = (await res.json()) as Record<string, unknown>;
+        assert.equal(body['code'], 'API_NOT_FOUND');
+        assert.equal(body['error'], 'API route not found');
+        assert.equal(JSON.stringify(body).includes('never-echo'), false);
+      }
+
+      // Normal frontend routes (including paths sharing the 'api' prefix like /api-docs) serve the SPA HTML
+      for (const spaPath of ['/', '/pos', '/customers', '/api-docs']) {
+        const res = await fetch(`${origin}${spaPath}`);
+        assert.equal(res.status, 200, `${spaPath} must serve SPA`);
+        assert.ok((res.headers.get('content-type') || '').includes('text/html'));
+        assert.ok((await res.text()).includes('SPA'));
+      }
+
+      // Existing API health, auth, and JSON parse error middleware behavior remain intact
+      const health = await fetch(`${origin}/api/health`);
+      assert.equal(health.status, 200);
+      assert.equal(((await health.json()) as Record<string, unknown>)['status'], 'ok');
+
+      const unauth = await fetch(`${origin}/api/products`);
+      assert.equal(unauth.status, 401);
+
+      const badJson = await fetch(`${origin}/api/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{bad json',
+      });
+      assert.equal(badJson.status, 400);
+      assert.equal(
+        ((await badJson.json()) as Record<string, unknown>)['error'],
+        'Invalid JSON request body'
+      );
+    } finally {
+      await new Promise<void>((resolve) => spaServer.close(() => resolve()));
+    }
+  });
+
+  test('46. Batch 2: React ErrorBoundary Renders Safe Recovery UI, Hides Stack/Secrets & Recovers on Reset', async () => {
+    const React = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { ErrorBoundary } = await import('../src/components/ErrorBoundary.tsx');
+
+    // 1. Normal render passes children through untouched
+    const normalHtml = renderToStaticMarkup(
+      React.createElement(
+        ErrorBoundary,
+        null,
+        React.createElement('div', null, 'Normal Store Screen')
+      )
+    );
+    assert.ok(normalHtml.includes('Normal Store Screen'));
+    assert.equal(normalHtml.includes('Something went wrong'), false);
+
+    // 2. Derived error state flips hasError to true
+    assert.deepEqual(ErrorBoundary.getDerivedStateFromError(), { hasError: true });
+
+    // 3. Error state renders recovery UI with retry action and NO internal message/stack/secret leakage
+    const capturedErrors: Error[] = [];
+    let resetCalled = 0;
+    const boundary = new ErrorBoundary({
+      children: React.createElement('div', null, 'Recovered Store Screen'),
+      onError: (err) => capturedErrors.push(err),
+      onReset: () => {
+        resetCalled += 1;
+      },
+    });
+    const secretError = new Error('SECRET_DB_TOKEN_XYZ_123 exploded at /srv/internal.ts:42');
+    boundary.componentDidCatch(secretError, { componentStack: '\n    at SecretComponent (secret.tsx:10)' });
+    assert.equal(capturedErrors.length, 1);
+    assert.strictEqual(capturedErrors[0], secretError);
+
+    boundary.state = { hasError: true };
+    const fallbackHtml = renderToStaticMarkup(
+      boundary.render() as React.ReactElement
+    );
+    assert.ok(fallbackHtml.includes('role="alert"'));
+    assert.ok(fallbackHtml.includes('Something went wrong'));
+    assert.ok(fallbackHtml.includes('Try Again'));
+    assert.ok(fallbackHtml.includes('Reload Page'));
+    assert.equal(fallbackHtml.includes('SECRET_DB_TOKEN_XYZ_123'), false);
+    assert.equal(fallbackHtml.includes('internal.ts'), false);
+    assert.equal(fallbackHtml.includes('SecretComponent'), false);
+
+    // 4. Reset action restores hasError=false, invokes onReset, and renders children again
+    let stateUpdate: { hasError: boolean } | null = null;
+    boundary.setState = ((partial: { hasError: boolean }) => {
+      stateUpdate = partial;
+      boundary.state = partial;
+    }) as typeof boundary.setState;
+
+    boundary.resetErrorBoundary();
+    assert.deepEqual(stateUpdate, { hasError: false });
+    assert.equal(resetCalled, 1);
+    const recoveredHtml = renderToStaticMarkup(
+      boundary.render() as React.ReactElement
+    );
+    assert.ok(recoveredHtml.includes('Recovered Store Screen'));
+
+    // 5. Custom fallback render prop receives working reset callback
+    let customResetFired = false;
+    const customBoundary = new ErrorBoundary({
+      children: React.createElement('div', null, 'OK'),
+      fallback: (reset) => {
+        assert.equal(typeof reset, 'function');
+        customResetFired = true;
+        return React.createElement('div', null, 'Custom Fallback');
+      },
+    });
+    customBoundary.state = { hasError: true };
+    const customHtml = renderToStaticMarkup(customBoundary.render() as React.ReactElement);
+    assert.equal(customResetFired, true);
+    assert.ok(customHtml.includes('Custom Fallback'));
+  });
+
+  test('47. Batch 3: CSV Formula Injection Neutralization Preserves Legitimate Negative Numbers', async () => {
+    const { escapeCsvCell } = await import('../src/utils/format.ts');
+
+    // Malicious formula payloads must be neutralized with leading apostrophe
+    assert.equal(escapeCsvCell('=SUM(A1:A2)'), "'=SUM(A1:A2)");
+    assert.equal(escapeCsvCell('+1+2'), "'+1+2");
+    assert.equal(escapeCsvCell('-1+2'), "'-1+2");
+    assert.equal(escapeCsvCell("-cmd|' /C calc'!A0"), "'-cmd|' /C calc'!A0");
+    assert.equal(escapeCsvCell('@SUM(A1)'), "'@SUM(A1)");
+    assert.equal(escapeCsvCell('  =1+1'), "'  =1+1");
+    assert.equal(escapeCsvCell('\t=1+1'), "'\t=1+1");
+    assert.equal(escapeCsvCell('\r=1+1'), '"\'\r=1+1"');
+    assert.equal(escapeCsvCell('\n=1+1'), '"\'\n=1+1"');
+    assert.equal(escapeCsvCell('\u0000@SUM(A1)'), "'\u0000@SUM(A1)");
+    assert.equal(escapeCsvCell('\u0007+HYPERLINK("http://x")'), '"\'\u0007+HYPERLINK(""http://x"")"');
+    assert.equal(escapeCsvCell('=1,2'), '"\'=1,2"');
+
+    // Legitimate negative numeric values must remain unprefixed numbers
+    assert.equal(escapeCsvCell(-125.5), '-125.5');
+    assert.equal(escapeCsvCell(-42), '-42');
+    assert.equal(escapeCsvCell(0), '0');
+    assert.equal(escapeCsvCell(199.99), '199.99');
+    assert.equal(escapeCsvCell('-125.50'), '-125.50');
+    assert.equal(escapeCsvCell('-0'), '-0');
+    assert.equal(escapeCsvCell(Number.NaN), '');
+    assert.equal(escapeCsvCell(Number.POSITIVE_INFINITY), '');
+
+    // Normal RFC 4180 quoting and nulls
+    assert.equal(escapeCsvCell(null), '');
+    assert.equal(escapeCsvCell(undefined), '');
+    assert.equal(escapeCsvCell('Plain Product'), 'Plain Product');
+    assert.equal(escapeCsvCell('Rice, 5kg'), '"Rice, 5kg"');
+    assert.equal(escapeCsvCell('He said "hi"'), '"He said ""hi"""');
+  });
+
+  test('48. Batch 3: Mobile Horizontal Scrolling Wraps Report, Audit Log & Stock Movement Tables', async () => {
+    const reportsSrc = await fs.readFile(path.resolve('src/pages/ReportsPage.tsx'), 'utf8');
+    const settingsSrc = await fs.readFile(path.resolve('src/pages/SettingsPage.tsx'), 'utf8');
+    const productsSrc = await fs.readFile(path.resolve('src/pages/ProductsPage.tsx'), 'utf8');
+
+    // Every report table in ReportsPage must live inside an overflow-x-auto container
+    const reportTableCount = (reportsSrc.match(/<table\b/g) ?? []).length;
+    const reportScrollCount = (reportsSrc.match(/overflow-x-auto[\s\S]{0,120}<table\b/g) ?? []).length;
+    assert.ok(reportTableCount >= 10, `Expected at least 10 tables in ReportsPage, found ${reportTableCount}`);
+    assert.equal(
+      reportScrollCount,
+      reportTableCount,
+      `Expected every table in ReportsPage (${reportTableCount}) to be preceded by overflow-x-auto (matched ${reportScrollCount})`
+    );
+
+    // Recent Audit Log table in SettingsPage must scroll horizontally
+    const auditHeadingIdx = settingsSrc.indexOf('Recent Audit Log');
+    assert.ok(auditHeadingIdx !== -1, 'Recent Audit Log section must exist');
+    const auditSlice = settingsSrc.slice(auditHeadingIdx, auditHeadingIdx + 250);
+    assert.ok(auditSlice.includes('overflow-x-auto'), 'Recent Audit Log container must have overflow-x-auto');
+
+    // Stock Movement History modal table in ProductsPage must scroll horizontally
+    const movHeadingIdx = productsSrc.indexOf('Stock Movement History');
+    assert.ok(movHeadingIdx !== -1, 'Stock Movement History section must exist');
+    const movSlice = productsSrc.slice(movHeadingIdx, movHeadingIdx + 350);
+    assert.ok(movSlice.includes('overflow-x-auto'), 'Stock Movement History container must have overflow-x-auto');
+  });
+
+  test('49. Batch 3: Frontend HTTP Helpers Safely Handle Proxy HTML 502/503, Empty Bodies & Invalid JSON', async () => {
+    const { parseApiError, readResponseJsonSafe } = await import('../src/utils/http.ts');
+
+    // HTML proxy 502 error must NOT leak raw HTML or throw SyntaxError
+    const html502 = new Response('<html><body><h1>502 Bad Gateway</h1></body></html>', {
+      status: 502,
+      headers: { 'Content-Type': 'text/html' },
+    });
+    const msg502 = await parseApiError(html502, 'Backup retry failed');
+    assert.equal(msg502, 'Backup retry failed (HTTP 502)');
+    assert.equal(msg502.includes('<html>'), false);
+
+    // HTML 503 on a 200-ish or unexpected body throws a clean message from readResponseJsonSafe
+    const html503 = new Response('<!DOCTYPE html><html>Service Unavailable</html>', {
+      status: 503,
+      headers: { 'Content-Type': 'text/html' },
+    });
+    await assert.rejects(
+      () => readResponseJsonSafe(html503, 'Failed to load products'),
+      /Failed to load products \(unexpected server response, HTTP 503\)/
+    );
+
+    // Empty body throws cleanly
+    const emptyRes = new Response('', { status: 200 });
+    await assert.rejects(
+      () => readResponseJsonSafe(emptyRes, 'Failed to load reminders'),
+      /Failed to load reminders \(empty server response, HTTP 200\)/
+    );
+
+    // Valid JSON error payload extracts .error cleanly
+    const jsonErr = new Response(JSON.stringify({ error: 'Permission denied' }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    assert.equal(await parseApiError(jsonErr, 'Fallback'), 'Permission denied');
+
+    // Valid JSON body parses cleanly
+    const okRes = new Response(JSON.stringify({ ok: true, count: 3 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    assert.deepEqual(await readResponseJsonSafe(okRes, 'Fallback'), { ok: true, count: 3 });
+
+    // Confirm previously swallowed call sites now check res.ok and use shared helpers
+    const appSrc = await fs.readFile(path.resolve('src/App.tsx'), 'utf8');
+    const posSrc = await fs.readFile(path.resolve('src/pages/SalesPosPage.tsx'), 'utf8');
+    const remindersSrc = await fs.readFile(path.resolve('src/pages/RemindersPage.tsx'), 'utf8');
+    const inventorySrc = await fs.readFile(path.resolve('src/pages/InventoryPage.tsx'), 'utf8');
+
+    assert.ok(appSrc.includes('setBackupRetryError'));
+    assert.ok(appSrc.includes("await parseApiError(res, 'Backup retry failed')"));
+    assert.ok(posSrc.includes("parseApiError(pRes, 'Failed to load products')"));
+    assert.ok(posSrc.includes("parseApiError(cRes, 'Failed to load customers')"));
+    assert.ok(posSrc.includes("parseApiError(sRes, 'Failed to load recent sales')"));
+    assert.ok(remindersSrc.includes('setPreferredDay(previousDay)'));
+    assert.ok(remindersSrc.includes("parseApiError(res, 'Failed to save reminder day')"));
+    assert.ok(inventorySrc.includes("parseApiError(res, 'Failed to remove item')"));
+    assert.ok(inventorySrc.includes("parseApiError(res, 'Failed to mark PO shared')"));
+  });
+
+  test('50. Batch 3: Expense & Backup Deletions Require Safe In-App Confirmation (No window.confirm)', async () => {
+    const expensesSrc = await fs.readFile(path.resolve('src/pages/ExpensesPage.tsx'), 'utf8');
+    const settingsSrc = await fs.readFile(path.resolve('src/pages/SettingsPage.tsx'), 'utf8');
+
+    assert.equal(expensesSrc.includes('window.confirm'), false);
+    assert.equal(settingsSrc.includes('window.confirm'), false);
+
+    // Expenses delete button must stage deleteTarget rather than calling DELETE immediately
+    assert.ok(expensesSrc.includes('onClick={() => setDeleteTarget(e)}'));
+    assert.ok(expensesSrc.includes('id="delete-expense-title"'));
+    assert.ok(expensesSrc.includes('onClick={() => setDeleteTarget(null)}'));
+    assert.ok(expensesSrc.includes('onClick={() => void handleConfirmDelete()}'));
+
+    // Settings backup delete button must stage deleteBackupTarget while preserving disabled guards
+    assert.ok(settingsSrc.includes('disabled={isLastVerified || deletingBackupId === b.id}'));
+    assert.ok(settingsSrc.includes('onClick={() => setDeleteBackupTarget(b)}'));
+    assert.ok(settingsSrc.includes('id="delete-backup-title"'));
+    assert.ok(settingsSrc.includes('onClick={() => setDeleteBackupTarget(null)}'));
+    assert.ok(settingsSrc.includes('onClick={() => void handleDeleteBackup(deleteBackupTarget)}'));
+  });
+
+  test('51. Batch 3: Active Entity Validation Blocks Inactive Customer on Sale and Inactive Supplier/Product on Purchase', async () => {
+    const [activeProd] = await db
+      .insert(products)
+      .values({
+        name: 'Batch3 Active Oil',
+        category: 'Oil',
+        unit: 'L',
+        purchasePrice: '100.00',
+        sellingPrice: '140.00',
+        stockQuantity: '20.000',
+        minStockThreshold: '2.000',
+        isActive: true,
+      })
+      .returning();
+
+    const [inactiveProd] = await db
+      .insert(products)
+      .values({
+        name: 'Batch3 Inactive Soap',
+        category: 'Soap',
+        unit: 'pcs',
+        purchasePrice: '20.00',
+        sellingPrice: '30.00',
+        stockQuantity: '10.000',
+        minStockThreshold: '2.000',
+        isActive: false,
+      })
+      .returning();
+
+    const [inactiveCust] = await db
+      .insert(customers)
+      .values({
+        fullName: 'Batch3 Inactive Customer',
+        mobile: '9800000091',
+        openingBalance: '0.00',
+        outstandingBalance: '0.00',
+        isActive: false,
+      })
+      .returning();
+
+    const [activeSup] = await db
+      .insert(suppliers)
+      .values({
+        name: 'Batch3 Active Supplier',
+        phone: '9800000092',
+        isActive: true,
+      })
+      .returning();
+
+    const [inactiveSup] = await db
+      .insert(suppliers)
+      .values({
+        name: 'Batch3 Inactive Supplier',
+        phone: '9800000093',
+        isActive: false,
+      })
+      .returning();
+
+    const salesBefore = (await db.select().from(sales)).length;
+    const purchasesBefore = (await db.select().from(purchases)).length;
+    const movementsBefore = (await db.select().from(stockMovements)).length;
+
+    // 1. Sale with inactive customer must fail 400 CUSTOMER_INACTIVE without mutating stock/sales
+    const inactiveCustSale = await api('/api/sales', {
+      method: 'POST',
+      token: 'token-admin',
+      body: {
+        customerId: inactiveCust.id,
+        items: [{ productId: activeProd.id, quantity: 2 }],
+        paymentMethod: 'cash',
+      },
+    });
+    assert.equal(inactiveCustSale.status, 400);
+    assert.equal(inactiveCustSale.json.code, 'CUSTOMER_INACTIVE');
+
+    // 2. Purchase with inactive supplier must fail 400 SUPPLIER_INACTIVE
+    const inactiveSupPurchase = await api('/api/purchases', {
+      method: 'POST',
+      token: 'token-admin',
+      body: {
+        supplierId: inactiveSup.id,
+        items: [{ productId: activeProd.id, quantity: 5, purchasePrice: 100 }],
+        paymentMethod: 'cash',
+        paymentStatus: 'paid',
+      },
+    });
+    assert.equal(inactiveSupPurchase.status, 400);
+    assert.equal(inactiveSupPurchase.json.code, 'SUPPLIER_INACTIVE');
+
+    // 3. Purchase with inactive product must fail 400 PRODUCT_INACTIVE
+    const inactiveProdPurchase = await api('/api/purchases', {
+      method: 'POST',
+      token: 'token-admin',
+      body: {
+        supplierId: activeSup.id,
+        items: [{ productId: inactiveProd.id, quantity: 5, purchasePrice: 20 }],
+        paymentMethod: 'cash',
+        paymentStatus: 'paid',
+      },
+    });
+    assert.equal(inactiveProdPurchase.status, 400);
+    assert.equal(inactiveProdPurchase.json.code, 'PRODUCT_INACTIVE');
+
+    // Confirm zero stock or financial side effects occurred
+    const [activeProdAfter] = await db.select().from(products).where(eq(products.id, activeProd.id));
+    const [inactiveProdAfter] = await db.select().from(products).where(eq(products.id, inactiveProd.id));
+    assert.equal(Number(activeProdAfter.stockQuantity), 20);
+    assert.equal(Number(inactiveProdAfter.stockQuantity), 10);
+    assert.equal((await db.select().from(sales)).length, salesBefore);
+    assert.equal((await db.select().from(purchases)).length, purchasesBefore);
+    assert.equal((await db.select().from(stockMovements)).length, movementsBefore);
+  });
+
+  test('52. Batch 3: Strict Payment Method & Mode Validation Rejects Unknown Values Instead of Defaulting to Cash', async () => {
+    const [prod] = await db
+      .insert(products)
+      .values({
+        name: 'Batch3 PayVal Rice',
+        category: 'Grains',
+        unit: 'kg',
+        purchasePrice: '50.00',
+        sellingPrice: '70.00',
+        stockQuantity: '10.000',
+        minStockThreshold: '1.000',
+        isActive: true,
+      })
+      .returning();
+
+    const [sup] = await db
+      .insert(suppliers)
+      .values({
+        name: 'Batch3 PayVal Supplier',
+        phone: '9800000094',
+        isActive: true,
+      })
+      .returning();
+
+    const [cust] = await db
+      .insert(customers)
+      .values({
+        fullName: 'Batch3 PayVal Customer',
+        mobile: '9800000095',
+        openingBalance: '500.00',
+        outstandingBalance: '500.00',
+        isActive: true,
+      })
+      .returning();
+
+    // Expenses: reject unknown/non-string modes; accept cash & upi
+    for (const badMode of ['card', 'cheque', 'crypto', 123]) {
+      const res = await api('/api/expenses', {
+        method: 'POST',
+        token: 'token-admin',
+        body: { category: 'Other', amount: 50, paymentMode: badMode },
+      });
+      assert.equal(res.status, 400, `Expense should reject paymentMode=${String(badMode)}`);
+      assert.equal(res.json.code, 'INVALID_PAYMENT_MODE');
+    }
+    const okExp = await api('/api/expenses', {
+      method: 'POST',
+      token: 'token-admin',
+      body: { category: 'Other', amount: 50, paymentMode: 'UPI' },
+    });
+    assert.equal(okExp.status, 201);
+    assert.equal(okExp.json.expense.paymentMode, 'upi');
+
+    // Customer Udhaar payments: reject unknown modes; accept cash & upi
+    for (const badMode of ['card', 'bank_transfer', {}]) {
+      const res = await api(`/api/customers/${cust.id}/transactions`, {
+        method: 'POST',
+        token: 'token-admin',
+        body: { transactionType: 'payment_partial', amount: 100, paymentMode: badMode },
+      });
+      assert.equal(res.status, 400, `Customer payment should reject paymentMode=${String(badMode)}`);
+      assert.equal(res.json.code, 'INVALID_PAYMENT_MODE');
+    }
+    const okCustPay = await api(`/api/customers/${cust.id}/transactions`, {
+      method: 'POST',
+      token: 'token-admin',
+      body: { transactionType: 'payment_partial', amount: 100, paymentMode: 'upi' },
+    });
+    assert.equal(okCustPay.status, 201);
+
+    // Purchases creation: reject unknown paymentMethod; accept documented types
+    for (const badMethod of ['card', 'bitcoin', 42]) {
+      const res = await api('/api/purchases', {
+        method: 'POST',
+        token: 'token-admin',
+        body: {
+          supplierId: sup.id,
+          items: [{ productId: prod.id, quantity: 2, purchasePrice: 50 }],
+          paymentMethod: badMethod,
+          paymentStatus: 'partial',
+          amountPaid: 40,
+        },
+      });
+      assert.equal(res.status, 400, `Purchase should reject paymentMethod=${String(badMethod)}`);
+      assert.equal(res.json.code, 'INVALID_PAYMENT_METHOD');
+    }
+    const okPurchase = await api('/api/purchases', {
+      method: 'POST',
+      token: 'token-admin',
+      body: {
+        supplierId: sup.id,
+        items: [{ productId: prod.id, quantity: 2, purchasePrice: 50 }],
+        paymentMethod: 'bank_transfer',
+        paymentStatus: 'partial',
+        amountPaid: 40,
+      },
+    });
+    assert.equal(okPurchase.status, 201);
+    const poId = okPurchase.json.purchase.id;
+
+    // Supplier payment endpoint: reject unknown paymentMethod; accept cheque
+    const badPoPay = await api(`/api/purchases/${poId}/pay`, {
+      method: 'POST',
+      token: 'token-admin',
+      body: { amount: 20, paymentMethod: 'wire_invalid' },
+    });
+    assert.equal(badPoPay.status, 400);
+    assert.equal(badPoPay.json.code, 'INVALID_PAYMENT_METHOD');
+
+    const okPoPay = await api(`/api/purchases/${poId}/pay`, {
+      method: 'POST',
+      token: 'token-admin',
+      body: { amount: 20, paymentMethod: 'cheque' },
+    });
+    assert.equal(okPoPay.status, 200);
+    assert.equal(okPoPay.json.payment.paymentMethod, 'cheque');
+  });
+
+  test('53. Batch 3: PO Number Collision Retry Recovers Only on purchase_number Unique Conflict', async () => {
+    const {
+      isPurchaseNumberUniqueConflict,
+      runWithPurchaseNumberRetry,
+    } = await import('../src/server/routes/purchases.ts');
+
+    // Classifier checks
+    const poConflictErr = { code: '23505', constraint: 'purchases_purchase_number_unique' };
+    const otherUniqueErr = { code: '23505', constraint: 'users_email_unique' };
+    const fkErr = { code: '23503', detail: 'purchase_number reference failed' };
+    assert.equal(isPurchaseNumberUniqueConflict(poConflictErr), true);
+    assert.equal(
+      isPurchaseNumberUniqueConflict({
+        cause: {
+          code: '23505',
+          detail: 'Key (purchase_number)=(PO-20261220-123456) already exists.',
+        },
+      }),
+      true
+    );
+    assert.equal(isPurchaseNumberUniqueConflict(otherUniqueErr), false);
+    assert.equal(isPurchaseNumberUniqueConflict(fkErr), false);
+
+    // 1. Retries on purchase_number 23505 and succeeds on subsequent attempt
+    const seq = ['PO-COLLIDE-1', 'PO-UNIQUE-2'];
+    let idx = 0;
+    const seen: string[] = [];
+    const recovered = await runWithPurchaseNumberRetry(
+      async (poNumber) => {
+        seen.push(poNumber);
+        if (poNumber === 'PO-COLLIDE-1') {
+          throw poConflictErr;
+        }
+        return { purchaseNumber: poNumber };
+      },
+      { maxAttempts: 3, generateNumber: () => seq[idx++] ?? 'PO-FALLBACK' }
+    );
+    assert.deepEqual(seen, ['PO-COLLIDE-1', 'PO-UNIQUE-2']);
+    assert.equal(recovered.purchaseNumber, 'PO-UNIQUE-2');
+
+    // 2. Does NOT retry unrelated DB errors
+    let unrelatedAttempts = 0;
+    await assert.rejects(
+      () =>
+        runWithPurchaseNumberRetry(
+          async () => {
+            unrelatedAttempts += 1;
+            throw otherUniqueErr;
+          },
+          { maxAttempts: 5, generateNumber: () => 'PO-ANY' }
+        ),
+      (err: unknown) => err === otherUniqueErr
+    );
+    assert.equal(unrelatedAttempts, 1);
+
+    // 3. Exhausts maxAttempts on persistent purchase_number collisions and returns 409 HttpError
+    let exhaustAttempts = 0;
+    await assert.rejects(
+      () =>
+        runWithPurchaseNumberRetry(
+          async () => {
+            exhaustAttempts += 1;
+            throw poConflictErr;
+          },
+          { maxAttempts: 3, generateNumber: () => 'PO-ALWAYS-TAKEN' }
+        ),
+      (err: unknown) =>
+        err instanceof Error &&
+        'status' in err &&
+        (err as { status?: number; code?: string }).status === 409 &&
+        (err as { status?: number; code?: string }).code === 'PURCHASE_NUMBER_CONFLICT'
+    );
+    assert.equal(exhaustAttempts, 3);
+
+    // 4. Real DB verification: colliding insert on isolated test DB triggers retry and succeeds
+    const [sup] = await db
+      .insert(suppliers)
+      .values({ name: 'Batch3 PO Retry Sup', phone: '9800000096', isActive: true })
+      .returning();
+    const fixedExisting = 'PO-20261220-900001';
+    const freshNumber = 'PO-20261220-900002';
+    await db.insert(purchases).values({
+      purchaseNumber: fixedExisting,
+      supplierId: sup.id,
+      totalAmount: '10.00',
+      amountPaid: '0.00',
+      paymentStatus: 'unpaid',
+      status: 'draft',
+    });
+
+    const dbSeq = [fixedExisting, freshNumber];
+    let dbIdx = 0;
+    const realRecovered = await runWithPurchaseNumberRetry(
+      async (poNumber) =>
+        db.transaction(async (tx) => {
+          const [row] = await tx
+            .insert(purchases)
+            .values({
+              purchaseNumber: poNumber,
+              supplierId: sup.id,
+              totalAmount: '25.00',
+              amountPaid: '0.00',
+              paymentStatus: 'unpaid',
+              status: 'draft',
+            })
+            .returning();
+          return row;
+        }),
+      { maxAttempts: 3, generateNumber: () => dbSeq[dbIdx++] }
+    );
+    assert.equal(dbIdx, 2);
+    assert.equal(realRecovered.purchaseNumber, freshNumber);
+  });
+
+  test('54. Starter Tier Environment-Aware Supabase Backup Bucket Isolation (Mocked HTTP, Zero Real Requests)', async () => {
+    const {
+      DEV_SUPABASE_BACKUP_BUCKET,
+      PROD_SUPABASE_BACKUP_BUCKET,
+      getSupabaseBackupConfig,
+      resolveSupabaseBackupBucket,
+    } = await import('../src/lib/supabase.ts');
+
+    // 1. Direct unit assertions for resolveSupabaseBackupBucket()
+    assert.deepEqual(
+      resolveSupabaseBackupBucket({
+        nodeEnv: 'development',
+        configuredBucket: PROD_SUPABASE_BACKUP_BUCKET,
+        sqlDbName: 'cloud_sql_development_database',
+      }),
+      {
+        bucket: DEV_SUPABASE_BACKUP_BUCKET,
+        valid: true,
+        environment: 'development',
+      }
+    );
+    assert.deepEqual(
+      resolveSupabaseBackupBucket({
+        nodeEnv: 'development',
+        configuredBucket: 'nested/invalid',
+      }),
+      {
+        bucket: DEV_SUPABASE_BACKUP_BUCKET,
+        valid: true,
+        environment: 'development',
+      }
+    );
+    assert.deepEqual(
+      resolveSupabaseBackupBucket({
+        nodeEnv: 'production',
+        configuredBucket: DEV_SUPABASE_BACKUP_BUCKET,
+        sqlDbName: 'cloud_sql_production_database',
+      }),
+      {
+        bucket: PROD_SUPABASE_BACKUP_BUCKET,
+        valid: true,
+        environment: 'production',
+      }
+    );
+    assert.deepEqual(
+      resolveSupabaseBackupBucket({
+        nodeEnv: 'production',
+        configuredBucket: DEV_SUPABASE_BACKUP_BUCKET,
+        sqlDbName: '',
+      }),
+      {
+        bucket: PROD_SUPABASE_BACKUP_BUCKET,
+        valid: true,
+        environment: 'production',
+      }
+    );
+
+    const prodDevDb = resolveSupabaseBackupBucket({
+      nodeEnv: 'production',
+      configuredBucket: PROD_SUPABASE_BACKUP_BUCKET,
+      sqlDbName: 'cloud_sql_development_database',
+    });
+    assert.equal(prodDevDb.valid, false);
+    assert.equal(prodDevDb.bucket, '');
+    assert.match(prodDevDb.error ?? '', /cloud_sql_development_database/);
+
+    for (const badEnv of ['', '   ', 'staging', 'preview']) {
+      const res = resolveSupabaseBackupBucket({
+        nodeEnv: badEnv,
+        configuredBucket: DEV_SUPABASE_BACKUP_BUCKET,
+      });
+      assert.equal(res.valid, false, `NODE_ENV="${badEnv}" must fail closed`);
+      assert.equal(res.environment, 'unknown');
+      assert.equal(res.bucket, '');
+    }
+
+    // NODE_ENV=test preserves existing normalization & validation behavior
+    assert.deepEqual(
+      resolveSupabaseBackupBucket({
+        nodeEnv: 'test',
+        configuredBucket: ` /${DEV_SUPABASE_BACKUP_BUCKET}/ `,
+      }),
+      {
+        bucket: DEV_SUPABASE_BACKUP_BUCKET,
+        valid: true,
+        environment: 'test',
+      }
+    );
+    const invalidTestBucket = resolveSupabaseBackupBucket({
+      nodeEnv: 'test',
+      configuredBucket: 'nested/bucket',
+    });
+    assert.equal(invalidTestBucket.valid, false);
+    assert.equal(invalidTestBucket.environment, 'test');
+    assert.match(invalidTestBucket.error ?? '', /path separators/i);
+
+    // 2. Mocked fetch verification across all Supabase operations
+    const prevNodeEnv = process.env['NODE_ENV'];
+    const prevSqlDbName = process.env['SQL_DB_NAME'];
+    const prevUrl = process.env['SUPABASE_URL'];
+    const prevKey = process.env['SUPABASE_SECRET_KEY'];
+    const prevBucket = process.env['SUPABASE_BACKUP_BUCKET'];
+    const prevFetch = globalThis.fetch;
+
+    const sampleFile = 'coco-backup-2026-12-21T00-00-00-000Z-abc123.json';
+    const sampleBuf = Buffer.from(JSON.stringify({ version: 1, test: true }), 'utf8');
+    const sampleSha = crypto.createHash('sha256').update(sampleBuf).digest('hex');
+
+    const recordedUrls: string[] = [];
+    const bucketPublicState: Record<string, boolean> = {
+      [DEV_SUPABASE_BACKUP_BUCKET]: false,
+      [PROD_SUPABASE_BACKUP_BUCKET]: false,
+    };
+
+    const restoreEnv = () => {
+      if (prevNodeEnv === undefined) delete process.env['NODE_ENV'];
+      else process.env['NODE_ENV'] = prevNodeEnv;
+      if (prevSqlDbName === undefined) delete process.env['SQL_DB_NAME'];
+      else process.env['SQL_DB_NAME'] = prevSqlDbName;
+      if (prevUrl === undefined) delete process.env['SUPABASE_URL'];
+      else process.env['SUPABASE_URL'] = prevUrl;
+      if (prevKey === undefined) delete process.env['SUPABASE_SECRET_KEY'];
+      else process.env['SUPABASE_SECRET_KEY'] = prevKey;
+      if (prevBucket === undefined) delete process.env['SUPABASE_BACKUP_BUCKET'];
+      else process.env['SUPABASE_BACKUP_BUCKET'] = prevBucket;
+      globalThis.fetch = prevFetch;
+      resetSupabaseBackupClient();
+    };
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const urlStr =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      recordedUrls.push(`${method} ${urlStr}`);
+
+      const u = new URL(urlStr);
+      // Confirm /rest/v1/ suffix was normalized off the mock Supabase project URL
+      assert.equal(u.pathname.startsWith('/storage/v1/'), true, `Unexpected path: ${u.pathname}`);
+
+      // GET /storage/v1/bucket/<bucket>
+      const bucketMatch = /^\/storage\/v1\/bucket\/([^/]+)$/.exec(u.pathname);
+      if (bucketMatch && method === 'GET') {
+        const bName = decodeURIComponent(bucketMatch[1]);
+        const isPub = bucketPublicState[bName];
+        if (isPub === undefined) {
+          return new Response(JSON.stringify({ message: 'Bucket not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ id: bName, name: bName, public: isPub, file_size_limit: 52428800 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // POST /storage/v1/object/list/<bucket>
+      if (/^\/storage\/v1\/object\/list\/[^/]+$/.test(u.pathname) && method === 'POST') {
+        return new Response(
+          JSON.stringify([
+            {
+              name: sampleFile,
+              created_at: '2026-12-21T00:00:00.000Z',
+              updated_at: '2026-12-21T00:00:00.000Z',
+              metadata: { size: sampleBuf.byteLength },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // POST /storage/v1/object/<bucket>/<file> (upload)
+      if (/^\/storage\/v1\/object\/[^/]+\/[^/]+$/.test(u.pathname) && method === 'POST') {
+        return new Response(JSON.stringify({ Key: u.pathname }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      // GET /storage/v1/object/<bucket>/<file> (download / stream SHA-256 verification)
+      if (/^\/storage\/v1\/object\/[^/]+\/[^/]+$/.test(u.pathname) && method === 'GET') {
+        return new Response(sampleBuf, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      // DELETE /storage/v1/object/<bucket> (remove)
+      if (/^\/storage\/v1\/object\/[^/]+$/.test(u.pathname) && method === 'DELETE') {
+        return new Response(JSON.stringify([{ name: sampleFile }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      return new Response(JSON.stringify({ error: `Unhandled mock request: ${method} ${u.pathname}` }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      process.env['SUPABASE_URL'] = 'https://mock-supabase.invalid/rest/v1/';
+      process.env['SUPABASE_SECRET_KEY'] = 'sb_secret_mock_isolated_key_only';
+      resetSupabaseBackupClient();
+
+      // A. Invalid configurations must fail closed and emit ZERO Supabase HTTP requests
+      const invalidCases = [
+        { nodeEnv: 'production', sqlDbName: 'cloud_sql_development_database' },
+        { nodeEnv: undefined, sqlDbName: 'cloud_sql_production_database' },
+        { nodeEnv: 'staging', sqlDbName: 'cloud_sql_production_database' },
+      ] as const;
+
+      for (const tc of invalidCases) {
+        recordedUrls.length = 0;
+        if (tc.nodeEnv === undefined) delete process.env['NODE_ENV'];
+        else process.env['NODE_ENV'] = tc.nodeEnv;
+        process.env['SQL_DB_NAME'] = tc.sqlDbName;
+        process.env['SUPABASE_BACKUP_BUCKET'] = DEV_SUPABASE_BACKUP_BUCKET;
+        resetSupabaseBackupClient();
+
+        assert.equal(getSupabaseBackupConfig().configured, false);
+        const conn = await checkSupabaseBackupConnectionWithObjects();
+        assert.equal(conn.cloudStatus.status, 'error');
+        assert.equal(conn.cloudStatus.configured, false);
+        await assert.rejects(() => uploadBackupToSupabase(sampleFile, sampleBuf, sampleSha));
+        await assert.rejects(() => listSupabaseBackups());
+        await assert.rejects(() => downloadBackupFromSupabase(sampleFile));
+        await assert.rejects(() => deleteBackupsFromSupabase([sampleFile]));
+        assert.equal(
+          recordedUrls.length,
+          0,
+          `Invalid config (${String(tc.nodeEnv)}/${tc.sqlDbName}) made unexpected requests: ${recordedUrls.join(', ')}`
+        );
+      }
+
+      // B. Development mode ignores SUPABASE_BACKUP_BUCKET=prod and touches ONLY dev bucket
+      recordedUrls.length = 0;
+      process.env['NODE_ENV'] = 'development';
+      process.env['SQL_DB_NAME'] = 'cloud_sql_development_database';
+      process.env['SUPABASE_BACKUP_BUCKET'] = PROD_SUPABASE_BACKUP_BUCKET;
+      resetSupabaseBackupClient();
+
+      assert.equal(getSupabaseBackupConfig().bucket, DEV_SUPABASE_BACKUP_BUCKET);
+      const devConn = await checkSupabaseBackupConnectionWithObjects();
+      assert.equal(devConn.cloudStatus.connected, true);
+      assert.equal(devConn.cloudStatus.bucket, DEV_SUPABASE_BACKUP_BUCKET);
+      assert.equal(devConn.cloudStatus.isPrivate, true);
+      const devUpload = await uploadBackupToSupabase(sampleFile, sampleBuf, sampleSha);
+      assert.equal(devUpload.bucket, DEV_SUPABASE_BACKUP_BUCKET);
+      assert.equal(devUpload.checksumVerified, true);
+      assert.equal((await listSupabaseBackups()).length, 1);
+      assert.equal((await downloadBackupFromSupabase(sampleFile)).equals(sampleBuf), true);
+      assert.equal(await deleteBackupsFromSupabase([sampleFile]), 1);
+      assert.ok(recordedUrls.length >= 6);
+      for (const reqLine of recordedUrls) {
+        assert.equal(
+          reqLine.includes(PROD_SUPABASE_BACKUP_BUCKET),
+          false,
+          `Development mode must NEVER touch production bucket: ${reqLine}`
+        );
+        assert.equal(
+          reqLine.includes(`/${DEV_SUPABASE_BACKUP_BUCKET}`),
+          true,
+          `Development request must target dev bucket: ${reqLine}`
+        );
+      }
+
+      // Private-bucket check remains active in development mode
+      bucketPublicState[DEV_SUPABASE_BACKUP_BUCKET] = true;
+      const devPubCheck = await checkSupabaseBackupConnectionWithObjects();
+      assert.equal(devPubCheck.cloudStatus.status, 'error');
+      assert.equal(devPubCheck.cloudStatus.isPrivate, false);
+      await assert.rejects(
+        () => uploadBackupToSupabase(sampleFile, sampleBuf, sampleSha),
+        /PUBLIC/i
+      );
+      bucketPublicState[DEV_SUPABASE_BACKUP_BUCKET] = false;
+
+      // C. Production mode ignores SUPABASE_BACKUP_BUCKET=dev and touches ONLY prod bucket
+      recordedUrls.length = 0;
+      process.env['NODE_ENV'] = 'production';
+      process.env['SQL_DB_NAME'] = 'cloud_sql_production_database';
+      process.env['SUPABASE_BACKUP_BUCKET'] = DEV_SUPABASE_BACKUP_BUCKET;
+      resetSupabaseBackupClient();
+
+      assert.equal(getSupabaseBackupConfig().bucket, PROD_SUPABASE_BACKUP_BUCKET);
+      const prodConn = await checkSupabaseBackupConnectionWithObjects();
+      assert.equal(prodConn.cloudStatus.connected, true);
+      assert.equal(prodConn.cloudStatus.bucket, PROD_SUPABASE_BACKUP_BUCKET);
+      assert.equal(prodConn.cloudStatus.isPrivate, true);
+      const prodUpload = await uploadBackupToSupabase(sampleFile, sampleBuf, sampleSha);
+      assert.equal(prodUpload.bucket, PROD_SUPABASE_BACKUP_BUCKET);
+      assert.equal(prodUpload.checksumVerified, true);
+      assert.equal((await listSupabaseBackups()).length, 1);
+      assert.equal((await downloadBackupFromSupabase(sampleFile)).equals(sampleBuf), true);
+      assert.equal(await deleteBackupsFromSupabase([sampleFile]), 1);
+      assert.ok(recordedUrls.length >= 6);
+      for (const reqLine of recordedUrls) {
+        assert.equal(
+          reqLine.includes(`/${PROD_SUPABASE_BACKUP_BUCKET}`),
+          true,
+          `Production request must target prod bucket: ${reqLine}`
+        );
+        // Ensure bare dev bucket segment is never targeted
+        assert.equal(
+          new RegExp(`/${DEV_SUPABASE_BACKUP_BUCKET}(?:/|$|\\?)`).test(reqLine),
+          false,
+          `Production mode must NEVER touch development bucket: ${reqLine}`
+        );
+      }
+
+      // Private-bucket check remains active in production mode
+      bucketPublicState[PROD_SUPABASE_BACKUP_BUCKET] = true;
+      const prodPubCheck = await checkSupabaseBackupConnectionWithObjects();
+      assert.equal(prodPubCheck.cloudStatus.status, 'error');
+      assert.equal(prodPubCheck.cloudStatus.isPrivate, false);
+      await assert.rejects(
+        () => uploadBackupToSupabase(sampleFile, sampleBuf, sampleSha),
+        /PUBLIC/i
+      );
+    } finally {
+      restoreEnv();
+    }
+
+    // 3. Static centralization checks (no hardcoded UI fallback or duplicated direct env reads)
+    const settingsSrc = await fs.readFile(path.resolve('src/pages/SettingsPage.tsx'), 'utf8');
+    assert.equal(settingsSrc.includes("'coco-smart-store-backups'"), false);
+    const supabaseSrc = await fs.readFile(path.resolve('src/lib/supabase.ts'), 'utf8');
+    const directEnvReads = supabaseSrc.match(/process\.env\[['"]SUPABASE_BACKUP_BUCKET['"]\]/g) ?? [];
+    assert.equal(
+      directEnvReads.length,
+      1,
+      `Expected exactly 1 direct read of SUPABASE_BACKUP_BUCKET inside resolveSupabaseBackupBucket(), found ${directEnvReads.length}`
+    );
+  });
+
+  test('55. Read-Only Schema Health Endpoint (GET /api/health/schema): Auth, 21 Tables, Columns & Exact Partial Unique Indexes', async () => {
+    // 1. Authorization: unauthenticated / invalid token -> 401, staff -> 403
+    const unauthRes = await api('/api/health/schema');
+    assert.equal(unauthRes.status, 401);
+
+    const badTokenRes = await api('/api/health/schema', { token: 'token-does-not-exist' });
+    assert.equal(badTokenRes.status, 401);
+
+    const staffBillRes = await api('/api/health/schema', { token: 'token-staff-bill' });
+    assert.equal(staffBillRes.status, 403);
+
+    const staffFullRes = await api('/api/health/schema', { token: 'token-staff-full' });
+    assert.equal(staffFullRes.status, 403);
+
+    // 2. Successful admin verification against live isolated test schema
+    const okRes = await api('/api/health/schema', { token: 'token-admin' });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.json.status, 'PASS');
+    assert.equal(typeof okRes.json.checkedAt, 'string');
+    assert.deepEqual(okRes.json.summary, {
+      tablesPassed: 21,
+      tablesTotal: 21,
+      columnsPassed: 2,
+      columnsTotal: 2,
+      indexesPassed: 2,
+      indexesTotal: 2,
+    });
+    assert.equal(okRes.json.checks.tables.length, 21);
+    assert.deepEqual(
+      okRes.json.checks.tables.map((t: { name: string }) => t.name),
+      [...REQUIRED_SCHEMA_TABLES]
+    );
+    assert.equal(
+      okRes.json.checks.tables.every((t: { status: string }) => t.status === 'PASS'),
+      true
+    );
+    assert.equal(
+      okRes.json.checks.columns.every((c: { status: string }) => c.status === 'PASS'),
+      true
+    );
+    assert.deepEqual(
+      okRes.json.checks.indexes.map((i: { name: string }) => i.name),
+      [...REQUIRED_SCHEMA_INDEXES]
+    );
+    assert.equal(
+      okRes.json.checks.indexes.every((i: { status: string }) => i.status === 'PASS'),
+      true
+    );
+
+    // Ensure response leaks no secrets, credentials, schema names, customer data, or raw SQL
+    const rawBody = JSON.stringify(okRes.json);
+    for (const forbidden of [
+      'SQL_PASSWORD',
+      'SQL_USER',
+      'SQL_HOST',
+      'SQL_DB_NAME',
+      'coco_test',
+      'owner@cocoshop.in',
+      'CREATE UNIQUE INDEX',
+      'pg_get_indexdef',
+    ]) {
+      assert.equal(
+        rawBody.includes(forbidden),
+        false,
+        `Schema health response must not leak "${forbidden}"`
+      );
+    }
+
+    // 3. Real isolated scratch schema tests (never touches public or coco_test)
+    const scratchSchema = 'coco_schema_check_tmp';
+    const { SCHEMA_TABLES_DDL } = await import('./testDbSetup.ts');
+
+    const resetScratchSchema = async () => {
+      await pool.query(`DROP SCHEMA IF EXISTS "${scratchSchema}" CASCADE`);
+      await pool.query(`CREATE SCHEMA "${scratchSchema}"`);
+      const client = await pool.connect();
+      try {
+        await client.query(`SET search_path TO "${scratchSchema}"`);
+        const statements = SCHEMA_TABLES_DDL.split(';')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const stmt of statements) {
+          await client.query(stmt);
+        }
+        await client.query(`SET search_path TO "${TEST_SCHEMA}"`);
+      } finally {
+        client.release();
+      }
+    };
+
+    try {
+      // 3a. Baseline scratch schema passes
+      await resetScratchSchema();
+      const scratchPass = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(scratchPass.status, 'PASS');
+
+      // 3b. Missing table fails that table check and overall status
+      await pool.query(`DROP TABLE "${scratchSchema}"."daily_cash_closings"`);
+      const missingTable = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(missingTable.status, 'FAIL');
+      assert.equal(missingTable.summary.tablesPassed, 20);
+      assert.equal(
+        missingTable.checks.tables.find((t) => t.name === 'daily_cash_closings')?.status,
+        'FAIL'
+      );
+      assert.equal(
+        missingTable.checks.tables.find((t) => t.name === 'daily_cash_closings')?.reason,
+        'Table not found'
+      );
+
+      // 3c. Missing columns fail column checks and overall status
+      await resetScratchSchema();
+      await pool.query(`ALTER TABLE "${scratchSchema}"."sales" DROP COLUMN "idempotency_key"`);
+      await pool.query(`ALTER TABLE "${scratchSchema}"."backup_logs" DROP COLUMN "deletion_state"`);
+      const missingCols = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(missingCols.status, 'FAIL');
+      assert.equal(missingCols.summary.columnsPassed, 0);
+      assert.equal(
+        missingCols.checks.columns.find((c) => c.name === 'sales.idempotency_key')?.status,
+        'FAIL'
+      );
+      assert.equal(
+        missingCols.checks.columns.find((c) => c.name === 'backup_logs.deletion_state')?.status,
+        'FAIL'
+      );
+
+      // 3d. Missing indexes fail index checks
+      await resetScratchSchema();
+      await pool.query(`DROP INDEX "${scratchSchema}"."sales_idempotency_key_unique_idx"`);
+      await pool.query(`DROP INDEX "${scratchSchema}"."products_active_sku_barcode_unique_idx"`);
+      const missingIdx = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(missingIdx.status, 'FAIL');
+      assert.equal(missingIdx.summary.indexesPassed, 0);
+      assert.equal(
+        missingIdx.checks.indexes.every((i) => i.reason === 'Index not found'),
+        true
+      );
+
+      // 3e. Non-unique index with matching name MUST FAIL
+      await pool.query(
+        `CREATE INDEX "sales_idempotency_key_unique_idx" ON "${scratchSchema}"."sales" ("idempotency_key") WHERE "idempotency_key" IS NOT NULL AND "idempotency_key" <> ''`
+      );
+      const nonUniqueIdx = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(
+        nonUniqueIdx.checks.indexes.find((i) => i.name === 'sales_idempotency_key_unique_idx')
+          ?.status,
+        'FAIL'
+      );
+      assert.equal(
+        nonUniqueIdx.checks.indexes.find((i) => i.name === 'sales_idempotency_key_unique_idx')
+          ?.reason,
+        'Index is not unique'
+      );
+
+      // 3f. Non-partial unique index (missing WHERE predicate) MUST FAIL
+      await pool.query(`DROP INDEX "${scratchSchema}"."sales_idempotency_key_unique_idx"`);
+      await pool.query(
+        `CREATE UNIQUE INDEX "sales_idempotency_key_unique_idx" ON "${scratchSchema}"."sales" ("idempotency_key")`
+      );
+      const nonPartialIdx = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(
+        nonPartialIdx.checks.indexes.find((i) => i.name === 'sales_idempotency_key_unique_idx')
+          ?.reason,
+        'Index is missing a partial WHERE predicate'
+      );
+
+      // 3g. Composite unique index (wrong key columns) MUST FAIL
+      await pool.query(`DROP INDEX "${scratchSchema}"."sales_idempotency_key_unique_idx"`);
+      await pool.query(
+        `CREATE UNIQUE INDEX "sales_idempotency_key_unique_idx" ON "${scratchSchema}"."sales" ("idempotency_key", "invoice_number") WHERE "idempotency_key" IS NOT NULL AND "idempotency_key" <> ''`
+      );
+      const compositeIdx = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(
+        compositeIdx.checks.indexes.find((i) => i.name === 'sales_idempotency_key_unique_idx')
+          ?.reason,
+        'Index key expression does not match required definition'
+      );
+
+      // 3h. Wrong key expression on products index (missing LOWER/TRIM) MUST FAIL
+      await pool.query(
+        `CREATE UNIQUE INDEX "products_active_sku_barcode_unique_idx" ON "${scratchSchema}"."products" ("sku_barcode") WHERE "is_active" = true AND TRIM("sku_barcode") <> ''`
+      );
+      const wrongBarcodeKey = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(
+        wrongBarcodeKey.checks.indexes.find(
+          (i) => i.name === 'products_active_sku_barcode_unique_idx'
+        )?.reason,
+        'Index key expression does not match required definition'
+      );
+
+      // 3i. Wrong WHERE predicate (OR instead of AND) MUST FAIL
+      await pool.query(`DROP INDEX "${scratchSchema}"."products_active_sku_barcode_unique_idx"`);
+      await pool.query(
+        `CREATE UNIQUE INDEX "products_active_sku_barcode_unique_idx" ON "${scratchSchema}"."products" (LOWER(TRIM("sku_barcode"))) WHERE "is_active" = true OR TRIM("sku_barcode") <> ''`
+      );
+      const wrongBarcodePredicate = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(
+        wrongBarcodePredicate.checks.indexes.find(
+          (i) => i.name === 'products_active_sku_barcode_unique_idx'
+        )?.reason,
+        'Index WHERE predicate does not match required definition'
+      );
+
+      // 3j. Index attached to wrong table MUST FAIL
+      await pool.query(`DROP INDEX "${scratchSchema}"."sales_idempotency_key_unique_idx"`);
+      await pool.query(
+        `CREATE UNIQUE INDEX "sales_idempotency_key_unique_idx" ON "${scratchSchema}"."sale_refunds" ("idempotency_key") WHERE "idempotency_key" IS NOT NULL AND "idempotency_key" <> ''`
+      );
+      const wrongTableIdx = await verifyDatabaseSchema(db, { schemaName: scratchSchema });
+      assert.equal(
+        wrongTableIdx.checks.indexes.find((i) => i.name === 'sales_idempotency_key_unique_idx')
+          ?.reason,
+        'Index is attached to the wrong table'
+      );
+    } finally {
+      await pool.query(`DROP SCHEMA IF EXISTS "${scratchSchema}" CASCADE`);
+    }
+
+    // 4. Mocked catalog checks for invalid index state and mismatched column constraints
+    let callIdx = 0;
+    const mockExecutor = {
+      execute: (async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return { rows: REQUIRED_SCHEMA_TABLES.map((table_name) => ({ table_name })) };
+        }
+        if (callIdx === 2) {
+          return {
+            rows: [
+              {
+                table_name: 'sales',
+                column_name: 'idempotency_key',
+                data_type: 'integer',
+                is_nullable: 'YES',
+                column_default: null,
+              },
+              {
+                table_name: 'backup_logs',
+                column_name: 'deletion_state',
+                data_type: 'text',
+                is_nullable: 'YES',
+                column_default: "''::text",
+              },
+            ],
+          };
+        }
+        return {
+          rows: [
+            {
+              index_name: 'sales_idempotency_key_unique_idx',
+              table_name: 'sales',
+              is_unique: true,
+              is_valid: false,
+              is_ready: true,
+              is_partial: true,
+              key_column_count: 1,
+              first_key_expr: 'idempotency_key',
+              predicate: "((idempotency_key IS NOT NULL) AND (idempotency_key <> ''::text))",
+            },
+            {
+              index_name: 'products_active_sku_barcode_unique_idx',
+              table_name: 'products',
+              is_unique: true,
+              is_valid: true,
+              is_ready: true,
+              is_partial: true,
+              key_column_count: 1,
+              first_key_expr: 'lower(btrim(sku_barcode))',
+              predicate: "((is_active = true) AND (btrim(sku_barcode) <> ''::text))",
+            },
+          ],
+        };
+      }) as typeof db.execute,
+    };
+
+    const mockReport = await verifyDatabaseSchema(mockExecutor);
+    assert.equal(mockReport.status, 'FAIL');
+    assert.equal(
+      mockReport.checks.columns.find((c) => c.name === 'sales.idempotency_key')?.reason,
+      'Expected column type text'
+    );
+    assert.equal(
+      mockReport.checks.columns.find((c) => c.name === 'backup_logs.deletion_state')?.reason,
+      'Column must be NOT NULL'
+    );
+    assert.equal(
+      mockReport.checks.indexes.find((i) => i.name === 'sales_idempotency_key_unique_idx')?.reason,
+      'Index is not valid or ready'
+    );
+    assert.equal(
+      mockReport.checks.indexes.find((i) => i.name === 'products_active_sku_barcode_unique_idx')
+        ?.status,
+      'PASS'
+    );
+
+    // 5. Static safety check: schemaHealthService uses read-only catalog queries only (no DDL/DML)
+    const serviceSrc = await fs.readFile(
+      path.resolve('src/server/services/schemaHealthService.ts'),
+      'utf8'
+    );
+    assert.equal(
+      /\b(CREATE\s+TABLE|CREATE\s+INDEX|ALTER\s+TABLE|DROP\s+TABLE|DROP\s+INDEX|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|TRUNCATE\s+)/i.test(
+        serviceSrc
+      ),
+      false,
+      'schemaHealthService.ts must contain read-only catalog queries only'
+    );
+  });
 });
-
-
-
-
-

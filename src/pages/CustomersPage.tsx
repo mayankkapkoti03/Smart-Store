@@ -1,11 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Plus, Search, BookOpen, Edit3 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import type { Customer, PaginationMeta } from '../types/shop.ts';
+import type { Customer, CustomerSummary, PaginationMeta } from '../types/shop.ts';
 import { formatDate, formatINR } from '../utils/format.ts';
 
 export function CustomersPage({ onOpenLedger }: { onOpenLedger: (customerId: number) => void }) {
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [summary, setSummary] = useState<CustomerSummary>({
+    totalCustomers: 0,
+    totalOutstandingUdhaar: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'due' | 'settled'>('all');
@@ -42,6 +46,17 @@ export function CustomersPage({ onOpenLedger }: { onOpenLedger: (customerId: num
       if (!res.ok) throw new Error(json.error || 'Failed to load customers');
       setCustomers(json.customers ?? []);
       if (json.pagination) setPagination(json.pagination);
+      if (json.summary) {
+        setSummary(json.summary as CustomerSummary);
+      } else if (json.pagination) {
+        setSummary({
+          totalCustomers: Number(json.pagination.total ?? 0),
+          totalOutstandingUdhaar: (json.customers ?? []).reduce(
+            (acc: number, c: Customer) => acc + Math.max(0, c.outstandingBalance),
+            0
+          ),
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load customers');
     } finally {
@@ -100,17 +115,15 @@ export function CustomersPage({ onOpenLedger }: { onOpenLedger: (customerId: num
     }
   }
 
-  const totalOutstanding = customers.reduce((acc, c) => acc + Math.max(0, c.outstandingBalance), 0);
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Customers</h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            {customers.length} customers · Total Receivable Udhaar:{' '}
+            {summary.totalCustomers} customers · Total Receivable Udhaar:{' '}
             <span className="font-mono-num font-semibold text-amber-700">
-              {formatINR(totalOutstanding)}
+              {formatINR(summary.totalOutstandingUdhaar)}
             </span>
           </p>
         </div>

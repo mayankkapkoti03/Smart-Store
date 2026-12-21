@@ -40,6 +40,7 @@ import {
   canAccessSection,
   hasUserPermission,
 } from './utils/rbac.ts';
+import { parseApiError } from './utils/http.ts';
 import { RoutePermissionGuard } from './components/RoutePermissionGuard.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
@@ -102,6 +103,7 @@ export default function App() {
     null
   );
   const [retryingScheduledBackup, setRetryingScheduledBackup] = useState(false);
+  const [backupRetryError, setBackupRetryError] = useState('');
 
   const refreshAdminBackupAlert = useCallback(async (role?: string) => {
     if (role !== 'admin') {
@@ -183,8 +185,14 @@ export default function App() {
   async function handleRetryBackupFromBanner() {
     if (dbUser?.role !== 'admin') return;
     setRetryingScheduledBackup(true);
+    setBackupRetryError('');
     try {
-      await authFetch('/api/backups/run', { method: 'POST' });
+      const res = await authFetch('/api/backups/run', { method: 'POST' });
+      if (!res.ok) {
+        throw new Error(await parseApiError(res, 'Backup retry failed'));
+      }
+    } catch (err) {
+      setBackupRetryError(err instanceof Error ? err.message : 'Backup retry failed');
     } finally {
       await refreshAdminBackupAlert('admin');
       setRetryingScheduledBackup(false);
@@ -574,15 +582,32 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {dbUser.role === 'admin' && section !== 'settings' && scheduledBackupAlert?.hasActiveFailure && (
-            <div className="mb-4 no-print">
-              <ScheduledBackupWarningBanner
-                alert={scheduledBackupAlert}
-                isAdmin={dbUser.role === 'admin'}
-                runningBackup={retryingScheduledBackup}
-                onOpenSettings={() => navigateTo('settings')}
-                onRetryBackup={() => void handleRetryBackupFromBanner()}
-              />
+          {dbUser.role === 'admin' && section !== 'settings' && (scheduledBackupAlert?.hasActiveFailure || backupRetryError) && (
+            <div className="mb-4 space-y-2 no-print">
+              {scheduledBackupAlert?.hasActiveFailure && (
+                <ScheduledBackupWarningBanner
+                  alert={scheduledBackupAlert}
+                  isAdmin={dbUser.role === 'admin'}
+                  runningBackup={retryingScheduledBackup}
+                  onOpenSettings={() => navigateTo('settings')}
+                  onRetryBackup={() => void handleRetryBackupFromBanner()}
+                />
+              )}
+              {backupRetryError && (
+                <div
+                  role="alert"
+                  className="flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+                >
+                  <span>{backupRetryError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setBackupRetryError('')}
+                    className="shrink-0 text-xs font-medium text-rose-700 hover:text-rose-900 underline cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
             </div>
           )}
           <RoutePermissionGuard
@@ -616,7 +641,7 @@ export default function App() {
             {section === 'purchases' && <PurchasesPage />}
             {section === 'suppliers' && <SuppliersPage />}
             {section === 'expenses' && <ExpensesPage userRole={dbUser.role} />}
-            {section === 'reports' && <ReportsPage />}
+            {section === 'reports' && <ReportsPage userRole={dbUser.role} />}
             {section === 'settings' && (
               <SettingsPage
                 currentUser={dbUser}

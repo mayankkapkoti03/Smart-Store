@@ -1,5 +1,8 @@
 {
   "name": "Smart Store",
   "description": "E-commerce REST API with JWT authentication, product management, shopping cart, and order processing.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

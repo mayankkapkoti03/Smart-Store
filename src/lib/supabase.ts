@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-export const DEFAULT_SUPABASE_BACKUP_BUCKET = 'coco-smart-store-backups';
+export const DEV_SUPABASE_BACKUP_BUCKET = 'coco-smart-store-backups';
+export const PROD_SUPABASE_BACKUP_BUCKET = 'coco-smart-store-backups-prod';
+export const DEFAULT_SUPABASE_BACKUP_BUCKET = DEV_SUPABASE_BACKUP_BUCKET;
 export const DEFAULT_SUPABASE_LIST_PAGE_SIZE = 100;
 const MAX_LIST_PAGES = 500;
 
@@ -133,29 +135,105 @@ export function normalizeSupabaseProjectUrl(rawUrl: string): string | null {
   }
 }
 
+export function normalizeSupabaseBucketName(rawBucket?: string): {
+  bucket: string;
+  valid: boolean;
+} {
+  const trimmed = (rawBucket ?? '').trim().replace(/^\/+|\/+$/g, '');
+  if (!trimmed) {
+    return { bucket: DEFAULT_SUPABASE_BACKUP_BUCKET, valid: true };
+  }
+  if (trimmed.includes('..') || !/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
+    return { bucket: trimmed, valid: false };
+  }
+  return { bucket: trimmed, valid: true };
+}
+
+export interface ResolvedSupabaseBackupBucket {
+  bucket: string;
+  valid: boolean;
+  environment: 'development' | 'production' | 'test' | 'unknown';
+  error?: string;
+}
+
+export function resolveSupabaseBackupBucket(options?: {
+  nodeEnv?: string;
+  configuredBucket?: string;
+  sqlDbName?: string;
+}): ResolvedSupabaseBackupBucket {
+  const nodeEnv = (options?.nodeEnv ?? process.env['NODE_ENV'] ?? '').trim().toLowerCase();
+  const sqlDbName = (options?.sqlDbName ?? process.env['SQL_DB_NAME'] ?? '').trim();
+
+  if (nodeEnv === 'development') {
+    return {
+      bucket: DEV_SUPABASE_BACKUP_BUCKET,
+      valid: true,
+      environment: 'development',
+    };
+  }
+
+  if (nodeEnv === 'production') {
+    if (sqlDbName === 'cloud_sql_development_database') {
+      return {
+        bucket: '',
+        valid: false,
+        environment: 'production',
+        error:
+          'Safety check blocked Supabase backup bucket access: NODE_ENV=production cannot use cloud_sql_development_database.',
+      };
+    }
+    return {
+      bucket: PROD_SUPABASE_BACKUP_BUCKET,
+      valid: true,
+      environment: 'production',
+    };
+  }
+
+  if (nodeEnv === 'test') {
+    const normalized = normalizeSupabaseBucketName(
+      options?.configuredBucket ?? process.env['SUPABASE_BACKUP_BUCKET']
+    );
+    return {
+      bucket: normalized.bucket,
+      valid: normalized.valid,
+      environment: 'test',
+      ...(normalized.valid
+        ? {}
+        : { error: 'SUPABASE_BACKUP_BUCKET must be a valid bucket name without path separators.' }),
+    };
+  }
+
+  return {
+    bucket: '',
+    valid: false,
+    environment: 'unknown',
+    error: `Refusing Supabase backup bucket access for unrecognized NODE_ENV="${
+      nodeEnv || '(unset)'
+    }". Expected "development" or "production".`,
+  };
+}
+
 function getSupabaseCredentials(): { url: string; secretKey: string; bucket: string } | null {
   const rawUrl = (process.env['SUPABASE_URL'] ?? '').trim();
   const url = normalizeSupabaseProjectUrl(rawUrl);
   const secretKey = (process.env['SUPABASE_SECRET_KEY'] ?? '').trim();
-  const bucket =
-    (process.env['SUPABASE_BACKUP_BUCKET'] ?? '').trim() || DEFAULT_SUPABASE_BACKUP_BUCKET;
-  if (!url || !secretKey) {
+  const bucketInfo = resolveSupabaseBackupBucket();
+  if (!url || !secretKey || !bucketInfo.valid) {
     return null;
   }
-  return { url, secretKey, bucket };
+  return { url, secretKey, bucket: bucketInfo.bucket };
 }
 
 export function getSupabaseBackupConfig(): SupabaseBackupConfig {
   const rawUrl = (process.env['SUPABASE_URL'] ?? '').trim();
   const normalizedUrl = normalizeSupabaseProjectUrl(rawUrl);
   const secretKey = (process.env['SUPABASE_SECRET_KEY'] ?? '').trim();
-  const bucket =
-    (process.env['SUPABASE_BACKUP_BUCKET'] ?? '').trim() || DEFAULT_SUPABASE_BACKUP_BUCKET;
+  const bucketInfo = resolveSupabaseBackupBucket();
 
   return {
     url: normalizedUrl ?? rawUrl,
-    bucket,
-    configured: Boolean(normalizedUrl && secretKey),
+    bucket: bucketInfo.bucket,
+    configured: Boolean(normalizedUrl && secretKey && bucketInfo.valid),
   };
 }
 
@@ -251,8 +329,27 @@ export async function checkSupabaseBackupConnectionWithObjects(): Promise<{
   const checkedAt = new Date().toISOString();
   const rawUrl = (process.env['SUPABASE_URL'] ?? '').trim();
   const rawKey = (process.env['SUPABASE_SECRET_KEY'] ?? '').trim();
-  const bucket =
-    (process.env['SUPABASE_BACKUP_BUCKET'] ?? '').trim() || DEFAULT_SUPABASE_BACKUP_BUCKET;
+  const bucketInfo = resolveSupabaseBackupBucket();
+  const bucket = bucketInfo.bucket;
+
+  if (!bucketInfo.valid) {
+    return {
+      cloudStatus: {
+        provider: 'Supabase Storage',
+        configured: false,
+        connected: false,
+        status: 'error',
+        bucket,
+        isPrivate: null,
+        cloudBackupCount: null,
+        fileSizeLimitBytes: null,
+        message:
+          bucketInfo.error ?? 'Supabase backup bucket configuration is invalid or unsafe.',
+        checkedAt,
+      },
+      cloudObjects: [],
+    };
+  }
 
   if (!rawUrl || !rawKey) {
     return {
@@ -413,9 +510,14 @@ async function streamDownloadAndVerifySha256(params: {
   downloadedBytes: number;
   actualSha256: string;
 }> {
+  const encodedObjectPath = params.objectName
+    .replace(/^\/+/, '')
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
   const objectUrl = `${params.baseUrl}/storage/v1/object/${encodeURIComponent(
     params.bucket
-  )}/${encodeURIComponent(params.objectName)}`;
+  )}/${encodedObjectPath}`;
 
   const headers: Record<string, string> = {
     apikey: params.secretKey,
@@ -470,6 +572,12 @@ export async function uploadBackupToSupabase(
   jsonBuffer: Buffer,
   expectedSha256: string
 ): Promise<SupabaseUploadResult> {
+  const bucketInfo = resolveSupabaseBackupBucket();
+  if (!bucketInfo.valid) {
+    throw new Error(
+      bucketInfo.error ?? 'Supabase backup bucket configuration is invalid or unsafe.'
+    );
+  }
   const creds = getSupabaseCredentials();
   const client = getSupabaseStorageClient();
   if (!client || !creds) {
@@ -630,9 +738,16 @@ export async function uploadBackupToSupabase(
 export async function listSupabaseBackups(options?: {
   pageSize?: number;
 }): Promise<SupabaseBackupObjectInfo[]> {
+  const bucketInfo = resolveSupabaseBackupBucket();
+  if (!bucketInfo.valid) {
+    throw new Error(
+      bucketInfo.error ?? 'Supabase backup bucket configuration is invalid or unsafe.'
+    );
+  }
+  const creds = getSupabaseCredentials();
   const client = getSupabaseStorageClient();
-  const { bucket } = getSupabaseBackupConfig();
-  if (!client) return [];
+  if (!client || !creds) return [];
+  const { bucket } = creds;
 
   const pageSize = Math.max(1, Math.min(1000, options?.pageSize ?? DEFAULT_SUPABASE_LIST_PAGE_SIZE));
   const seen = new Set<string>();
@@ -675,11 +790,18 @@ export async function listSupabaseBackups(options?: {
 }
 
 export async function downloadBackupFromSupabase(fileName: string): Promise<Buffer> {
+  const bucketInfo = resolveSupabaseBackupBucket();
+  if (!bucketInfo.valid) {
+    throw new Error(
+      bucketInfo.error ?? 'Supabase backup bucket configuration is invalid or unsafe.'
+    );
+  }
+  const creds = getSupabaseCredentials();
   const client = getSupabaseStorageClient();
-  const { bucket } = getSupabaseBackupConfig();
-  if (!client) {
+  if (!client || !creds) {
     throw new Error('Supabase Storage is not configured on the backend.');
   }
+  const { bucket } = creds;
 
   const safeName = validateSafeBackupObjectName(fileName);
   const { data, error } = await client.storage.from(bucket).download(safeName);
@@ -696,9 +818,17 @@ export async function downloadBackupFromSupabase(fileName: string): Promise<Buff
 }
 
 export async function deleteBackupsFromSupabase(fileNames: string[]): Promise<number> {
+  if (fileNames.length === 0) return 0;
+  const bucketInfo = resolveSupabaseBackupBucket();
+  if (!bucketInfo.valid) {
+    throw new Error(
+      bucketInfo.error ?? 'Supabase backup bucket configuration is invalid or unsafe.'
+    );
+  }
+  const creds = getSupabaseCredentials();
   const client = getSupabaseStorageClient();
-  const { bucket } = getSupabaseBackupConfig();
-  if (!client || fileNames.length === 0) return 0;
+  if (!client || !creds) return 0;
+  const { bucket } = creds;
 
   const safeNames = fileNames.map((n) => validateSafeBackupObjectName(n));
   let deleted = 0;

@@ -15,6 +15,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import { parseApiError, readResponseJsonSafe } from '../utils/http.ts';
 import { ScheduledBackupWarningBanner } from '../components/ScheduledBackupWarningBanner.tsx';
 import type {
   BackupLog,
@@ -142,6 +143,7 @@ export function SettingsPage({
   const [restoreAcknowledged, setRestoreAcknowledged] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
   const [deletingBackupId, setDeletingBackupId] = useState<number | null>(null);
+  const [deleteBackupTarget, setDeleteBackupTarget] = useState<BackupLog | null>(null);
 
   const isAdmin = currentUser.role === 'admin';
 
@@ -406,11 +408,15 @@ export function SettingsPage({
     setMessage('');
     try {
       const res = await authFetch(`/api/backups/${backup.id}`, { method: 'DELETE' });
-      const json = await res.json();
       if (!res.ok) {
         await handleRefreshBackupStatus();
-        throw new Error(json.error || 'Failed to delete backup');
+        throw new Error(await parseApiError(res, 'Failed to delete backup'));
       }
+      const json = await readResponseJsonSafe<{ alreadyDeleted?: boolean }>(
+        res,
+        'Failed to delete backup'
+      );
+      setDeleteBackupTarget(null);
       setMessage(
         json.alreadyDeleted
           ? `Backup ${backup.fileName} was already deleted.`
@@ -839,7 +845,7 @@ export function SettingsPage({
                   {cloudStatus?.provider ?? 'Supabase Storage'}
                 </div>
                 <div className="text-xs text-slate-500 mt-0.5 font-mono-num">
-                  Bucket: {cloudStatus?.bucket ?? backupStorageInfo?.cloudBucket ?? 'coco-smart-store-backups'}
+                  Bucket: {cloudStatus?.bucket || backupStorageInfo?.cloudBucket || (loading ? 'Loading...' : 'Unavailable')}
                 </div>
               </div>
 
@@ -1110,7 +1116,7 @@ export function SettingsPage({
                                       ? 'Retry backup deletion cleanup'
                                       : 'Delete this backup'
                                 }
-                                onClick={() => void handleDeleteBackup(b)}
+                                onClick={() => setDeleteBackupTarget(b)}
                                 className="inline-flex items-center gap-1 px-2 py-1 border border-slate-200 rounded hover:bg-rose-50 hover:text-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-600 cursor-pointer"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -1212,7 +1218,7 @@ export function SettingsPage({
             <div className="px-5 py-3.5 border-b border-slate-200">
               <h2 className="text-base font-semibold text-slate-900">Recent Audit Log</h2>
             </div>
-            <div className="max-h-80 overflow-y-auto">
+            <div className="max-h-80 overflow-x-auto overflow-y-auto">
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                   <tr>
@@ -1253,6 +1259,74 @@ export function SettingsPage({
             </div>
           </div>
         </>
+      )}
+
+      {/* Delete Backup Confirmation Modal */}
+      {deleteBackupTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-backup-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 shadow-lg space-y-4">
+            <div className="space-y-1">
+              <h2 id="delete-backup-title" className="text-lg font-semibold text-slate-900">
+                {deleteBackupTarget.status === 'delete_partial' ||
+                deleteBackupTarget.status === 'deleting'
+                  ? 'Retry Backup Deletion?'
+                  : 'Delete Backup?'}
+              </h2>
+              <p className="text-sm text-slate-600">
+                {deleteBackupTarget.status === 'delete_partial' ||
+                deleteBackupTarget.status === 'deleting'
+                  ? 'This will retry cleaning up the remaining local and cloud copies of this backup.'
+                  : 'This permanently deletes the selected backup snapshot from storage. This action cannot be undone.'}
+              </p>
+            </div>
+            <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">File</span>
+                <span className="font-mono-num font-medium text-slate-900 break-all text-right">
+                  {deleteBackupTarget.fileName}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Type</span>
+                <span className="capitalize text-slate-900">{deleteBackupTarget.backupType}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Created</span>
+                <span className="text-slate-900">
+                  {formatDateTime(deleteBackupTarget.createdAt)}
+                </span>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={deletingBackupId === deleteBackupTarget.id}
+                onClick={() => setDeleteBackupTarget(null)}
+                className="px-4 py-2 text-sm font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingBackupId === deleteBackupTarget.id}
+                onClick={() => void handleDeleteBackup(deleteBackupTarget)}
+                className="px-4 py-2 text-sm font-medium bg-rose-700 hover:bg-rose-800 text-white rounded-lg disabled:opacity-50 cursor-pointer"
+              >
+                {deletingBackupId === deleteBackupTarget.id
+                  ? 'Deleting...'
+                  : deleteBackupTarget.status === 'delete_partial' ||
+                      deleteBackupTarget.status === 'deleting'
+                    ? 'Retry Delete'
+                    : 'Delete Backup'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

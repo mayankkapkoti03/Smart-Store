@@ -112,6 +112,11 @@ export interface Customer {
   createdAt: string;
 }
 
+export interface CustomerSummary {
+  totalCustomers: number;
+  totalOutstandingUdhaar: number;
+}
+
 export interface CreditTransaction {
   id: number;
   customerId: number;

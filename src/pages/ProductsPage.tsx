@@ -868,7 +868,7 @@ export function ProductsPage({ userRole }: { userRole: string }) {
             {detailProduct.movements.length === 0 ? (
               <p className="text-sm text-slate-500 py-4">No stock movements logged yet.</p>
             ) : (
-              <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-lg">
+              <div className="max-h-64 overflow-x-auto overflow-y-auto border border-slate-200 rounded-lg">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                     <tr>

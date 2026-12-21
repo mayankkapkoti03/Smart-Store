@@ -79,7 +79,21 @@ router.post(
       const amount = roundMoney(toNum(b.amount, 0));
       if (amount <= 0) throw new HttpError(400, 'Expense amount must be greater than zero');
 
-      const paymentMode = b.paymentMode === 'upi' ? 'upi' : 'cash';
+      let paymentMode: 'cash' | 'upi' = 'cash';
+      if (b.paymentMode !== undefined && b.paymentMode !== null && b.paymentMode !== '') {
+        if (typeof b.paymentMode !== 'string') {
+          throw new HttpError(400, 'Payment mode must be "cash" or "upi"', 'INVALID_PAYMENT_MODE');
+        }
+        const normalizedMode = b.paymentMode.trim().toLowerCase();
+        if (normalizedMode !== 'cash' && normalizedMode !== 'upi') {
+          throw new HttpError(
+            400,
+            `Invalid payment mode "${normalizedMode}". Allowed: cash, upi`,
+            'INVALID_PAYMENT_MODE'
+          );
+        }
+        paymentMode = normalizedMode;
+      }
       const expenseDate =
         validateIsoDate(b.expenseDate, 'Expense date') ?? todayIsoDate();
       const description = typeof b.description === 'string' ? b.description.trim() : '';

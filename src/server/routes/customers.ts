@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { asc, desc, eq } from 'drizzle-orm';
+import { asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import {
   creditTransactions,
@@ -17,6 +17,7 @@ import {
   HttpError,
   handleRouteError,
   logAudit,
+  parseStrictNumber,
   roundMoney,
   toMoneyStr,
   toNum,
@@ -103,11 +104,25 @@ router.get(
     const rawPage = req.query.page !== undefined ? Number(req.query.page) : null;
     const rawPageSize = req.query.pageSize !== undefined ? Number(req.query.pageSize) : null;
 
-    const rows = await db
-      .select()
-      .from(customers)
-      .where(eq(customers.isActive, true))
-      .orderBy(desc(customers.outstandingBalance), asc(customers.fullName));
+    const [rows, summaryRows] = await Promise.all([
+      db
+        .select()
+        .from(customers)
+        .where(eq(customers.isActive, true))
+        .orderBy(desc(customers.outstandingBalance), asc(customers.fullName)),
+      db
+        .select({
+          totalCustomers: sql<number>`COUNT(*)::int`,
+          totalOutstandingUdhaar: sql<string>`COALESCE(SUM(GREATEST(0, ${customers.outstandingBalance})), 0)`,
+        })
+        .from(customers)
+        .where(eq(customers.isActive, true)),
+    ]);
+
+    const summary = {
+      totalCustomers: Number(summaryRows[0]?.totalCustomers ?? 0),
+      totalOutstandingUdhaar: roundMoney(toNum(summaryRows[0]?.totalOutstandingUdhaar)),
+    };
 
     let list = rows.map((c) => ({
       ...c,
@@ -151,6 +166,7 @@ router.get(
     res.json({
       customers: paged,
       pagination: { page, pageSize, total, totalPages },
+      summary,
     });
   } catch (error) {
     handleRouteError(res, 'Failed to fetch customers', error);
@@ -351,12 +367,24 @@ router.post(
 
       const rawAmount = roundMoney(toNum(b.amount, 0));
       const description = typeof b.description === 'string' ? b.description.trim() : '';
-      const paymentMode =
-        transactionType === 'payment_partial' || transactionType === 'payment_full'
-          ? b.paymentMode === 'upi'
-            ? 'upi'
-            : 'cash'
-          : 'na';
+      let paymentMode: 'cash' | 'upi' | 'na' = 'na';
+      if (transactionType === 'payment_partial' || transactionType === 'payment_full') {
+        if (b.paymentMode === undefined || b.paymentMode === null || b.paymentMode === '') {
+          paymentMode = 'cash';
+        } else if (typeof b.paymentMode !== 'string') {
+          throw new HttpError(400, 'Payment mode must be "cash" or "upi"', 'INVALID_PAYMENT_MODE');
+        } else {
+          const normalizedMode = b.paymentMode.trim().toLowerCase();
+          if (normalizedMode !== 'cash' && normalizedMode !== 'upi') {
+            throw new HttpError(
+              400,
+              `Invalid payment mode "${normalizedMode}". Allowed: cash, upi`,
+              'INVALID_PAYMENT_MODE'
+            );
+          }
+          paymentMode = normalizedMode;
+        }
+      }
       const txDate = b.transactionDate ? new Date(b.transactionDate) : new Date();
       if (Number.isNaN(txDate.getTime())) throw new HttpError(400, 'Invalid transaction date');
 
@@ -462,11 +490,11 @@ router.put(
       }
 
       const b = req.body ?? {};
-      const newAmount = roundMoney(toNum(b.amount, 0));
+      const newAmount = roundMoney(parseStrictNumber(b.amount, 'Amount', { required: true }));
       const newDescription = typeof b.description === 'string' ? b.description.trim() : '';
       const editedReason = typeof b.editedReason === 'string' ? b.editedReason.trim() : '';
 
-      if (newAmount <= 0) throw new HttpError(400, 'Amount must be greater than zero');
+      if (newAmount === 0) throw new HttpError(400, 'Amount cannot be zero');
       if (!editedReason) {
         throw new HttpError(
           400,
@@ -497,6 +525,9 @@ router.put(
         const existing = existingRows[0];
         if (existing.transactionType === 'opening_balance') {
           throw new HttpError(400, 'Opening balance record cannot be edited here');
+        }
+        if (existing.transactionType !== 'adjustment' && newAmount <= 0) {
+          throw new HttpError(400, 'Amount must be greater than zero');
         }
 
         const prevAmount = toNum(existing.amount);

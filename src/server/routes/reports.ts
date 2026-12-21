@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { and, desc, eq, gte, inArray, lte, ne, sql } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
+import { CASH_CLOSING_LOCK_KEY } from '../../db/advisoryLocks.ts';
 import {
   creditTransactions,
   customers,
@@ -27,6 +28,7 @@ import {
   handleRouteError,
   istDateBounds,
   logAudit,
+  parseStrictNumber,
   roundMoney,
   toIstDateStr,
   todayIsoDate,
@@ -35,6 +37,8 @@ import {
   validateDateRange,
   validateIsoDate,
 } from '../helpers.ts';
+
+type CashClosingExecutor = Pick<typeof db, 'select' | 'execute'>;
 
 const router = Router();
 
@@ -49,7 +53,10 @@ function assertValidFromTo(from: string, to: string): void {
   }
 }
 
-export async function generateDailyCashClosingSummary(closingDate: string) {
+export async function generateDailyCashClosingSummary(
+  closingDate: string,
+  executor: CashClosingExecutor = db
+) {
   const validDate = validateIsoDate(closingDate, 'Closing date');
   if (!validDate) {
     throw new HttpError(400, 'Closing date is required', 'INVALID_DATE');
@@ -58,17 +65,10 @@ export async function generateDailyCashClosingSummary(closingDate: string) {
   const dayStartUtc = dayStart.toISOString();
   const dayEndUtc = dayEnd.toISOString();
 
-  const [
-    daySalesPaymentResult,
-    dayRefundRows,
-    dayCreditRows,
-    dayCashExpenseRows,
-    dayCashSupplierRows,
-  ] = await Promise.all([
-    db.execute<{
-      cash_sales: string;
-      upi_sales: string;
-    }>(sql`
+  const daySalesPaymentResult = await executor.execute<{
+    cash_sales: string;
+    upi_sales: string;
+  }>(sql`
       SELECT
         COALESCE(SUM(
           CASE
@@ -98,50 +98,53 @@ export async function generateDailyCashClosingSummary(closingDate: string) {
       WHERE s.status <> 'cancelled'
         AND s.sale_date >= ${dayStartUtc}::timestamp
         AND s.sale_date <= ${dayEndUtc}::timestamp
-    `),
-    db
-      .select({
-        paymentMethod: saleRefunds.paymentMethod,
-        total: sql<string>`COALESCE(SUM(${saleRefunds.amount}), 0)`,
-      })
-      .from(saleRefunds)
-      .where(and(gte(saleRefunds.refundDate, dayStart), lte(saleRefunds.refundDate, dayEnd)))
-      .groupBy(saleRefunds.paymentMethod),
-    db
-      .select({
-        paymentMode: creditTransactions.paymentMode,
-        total: sql<string>`COALESCE(SUM(${creditTransactions.amount}), 0)`,
-      })
-      .from(creditTransactions)
-      .where(
-        and(
-          inArray(creditTransactions.transactionType, ['payment_partial', 'payment_full']),
-          gte(creditTransactions.transactionDate, dayStart),
-          lte(creditTransactions.transactionDate, dayEnd)
-        )
+    `);
+
+  const dayRefundRows = await executor
+    .select({
+      paymentMethod: saleRefunds.paymentMethod,
+      total: sql<string>`COALESCE(SUM(${saleRefunds.amount}), 0)`,
+    })
+    .from(saleRefunds)
+    .where(and(gte(saleRefunds.refundDate, dayStart), lte(saleRefunds.refundDate, dayEnd)))
+    .groupBy(saleRefunds.paymentMethod);
+
+  const dayCreditRows = await executor
+    .select({
+      paymentMode: creditTransactions.paymentMode,
+      total: sql<string>`COALESCE(SUM(${creditTransactions.amount}), 0)`,
+    })
+    .from(creditTransactions)
+    .where(
+      and(
+        inArray(creditTransactions.transactionType, ['payment_partial', 'payment_full']),
+        gte(creditTransactions.transactionDate, dayStart),
+        lte(creditTransactions.transactionDate, dayEnd)
       )
-      .groupBy(creditTransactions.paymentMode),
-    db
-      .select({
-        total: sql<string>`COALESCE(SUM(${expenses.amount}), 0)`,
-      })
-      .from(expenses)
-      .where(and(eq(expenses.expenseDate, validDate), eq(expenses.paymentMode, 'cash'))),
-    db
-      .select({
-        total: sql<string>`COALESCE(SUM(${supplierPayments.amount}), 0)`,
-      })
-      .from(supplierPayments)
-      .innerJoin(purchases, eq(supplierPayments.purchaseId, purchases.id))
-      .where(
-        and(
-          eq(purchases.status, 'confirmed'),
-          eq(supplierPayments.paymentMethod, 'cash'),
-          gte(supplierPayments.paymentDate, dayStart),
-          lte(supplierPayments.paymentDate, dayEnd)
-        )
-      ),
-  ]);
+    )
+    .groupBy(creditTransactions.paymentMode);
+
+  const dayCashExpenseRows = await executor
+    .select({
+      total: sql<string>`COALESCE(SUM(${expenses.amount}), 0)`,
+    })
+    .from(expenses)
+    .where(and(eq(expenses.expenseDate, validDate), eq(expenses.paymentMode, 'cash')));
+
+  const dayCashSupplierRows = await executor
+    .select({
+      total: sql<string>`COALESCE(SUM(${supplierPayments.amount}), 0)`,
+    })
+    .from(supplierPayments)
+    .innerJoin(purchases, eq(supplierPayments.purchaseId, purchases.id))
+    .where(
+      and(
+        eq(purchases.status, 'confirmed'),
+        eq(supplierPayments.paymentMethod, 'cash'),
+        gte(supplierPayments.paymentDate, dayStart),
+        lte(supplierPayments.paymentDate, dayEnd)
+      )
+    );
 
   const cashSales = roundMoney(toNum(daySalesPaymentResult.rows[0]?.cash_sales));
   const upiSales = roundMoney(toNum(daySalesPaymentResult.rows[0]?.upi_sales));
@@ -853,36 +856,42 @@ router.post(
     try {
       const b = req.body ?? {};
       const closingDate = validateIsoDate(b.closingDate, 'Closing date') ?? todayIsoDate();
-      const countedCash = roundMoney(toNum(b.countedCash, -1));
-      if (countedCash < 0) {
-        throw new HttpError(400, 'Counted drawer cash must be zero or positive');
-      }
+      const countedCash = roundMoney(
+        parseStrictNumber(b.countedCash, 'Counted drawer cash', { required: true, min: 0 })
+      );
       const notes = typeof b.notes === 'string' ? b.notes.trim() : '';
+      const closingDateKey = Number(closingDate.replace(/-/g, ''));
 
-      const summary = await generateDailyCashClosingSummary(closingDate);
-      const variance = roundMoney(countedCash - summary.expectedCash);
+      const { saved, wasUpdate } = await db.transaction(async (tx) => {
+        // Serialize concurrent submissions for the same IST closing date even when no row exists yet.
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(${CASH_CLOSING_LOCK_KEY}, ${closingDateKey})`
+        );
 
-      const saved = await db.transaction(async (tx) => {
-        const [row] = await tx
-          .insert(dailyCashClosings)
-          .values({
-            closingDate,
-            cashSales: toMoneyStr(summary.cashSales),
-            udhaarCashCollected: toMoneyStr(summary.udhaarCashCollected),
-            cashRefunds: toMoneyStr(summary.cashRefunds),
-            upiRefunds: toMoneyStr(summary.upiRefunds),
-            cashExpenses: toMoneyStr(summary.cashExpenses),
-            cashSupplierPayments: toMoneyStr(summary.cashSupplierPayments),
-            expectedCash: toMoneyStr(summary.expectedCash),
-            countedCash: toMoneyStr(countedCash),
-            variance: toMoneyStr(variance),
-            expectedUpi: toMoneyStr(summary.expectedUpi),
-            notes,
-            closedByUserId: req.dbUser!.id,
-          })
-          .onConflictDoUpdate({
-            target: dailyCashClosings.closingDate,
-            set: {
+        const existingRows = await tx
+          .select()
+          .from(dailyCashClosings)
+          .where(eq(dailyCashClosings.closingDate, closingDate))
+          .for('update')
+          .limit(1);
+
+        const existing = existingRows[0] ?? null;
+        if (existing && req.dbUser!.role !== 'admin') {
+          throw new HttpError(
+            409,
+            `Daily cash register for ${closingDate} is already closed. Only a Shop Admin can update a closed day.`,
+            'CASH_CLOSING_ALREADY_CLOSED'
+          );
+        }
+
+        const summary = await generateDailyCashClosingSummary(closingDate, tx);
+        const variance = roundMoney(countedCash - summary.expectedCash);
+
+        let row: typeof dailyCashClosings.$inferSelect;
+        if (existing) {
+          const [updated] = await tx
+            .update(dailyCashClosings)
+            .set({
               cashSales: toMoneyStr(summary.cashSales),
               udhaarCashCollected: toMoneyStr(summary.udhaarCashCollected),
               cashRefunds: toMoneyStr(summary.cashRefunds),
@@ -895,16 +904,50 @@ router.post(
               expectedUpi: toMoneyStr(summary.expectedUpi),
               notes,
               closedByUserId: req.dbUser!.id,
-            },
-          })
-          .returning();
+            })
+            .where(eq(dailyCashClosings.id, existing.id))
+            .returning();
+          row = updated;
+        } else {
+          const [inserted] = await tx
+            .insert(dailyCashClosings)
+            .values({
+              closingDate,
+              cashSales: toMoneyStr(summary.cashSales),
+              udhaarCashCollected: toMoneyStr(summary.udhaarCashCollected),
+              cashRefunds: toMoneyStr(summary.cashRefunds),
+              upiRefunds: toMoneyStr(summary.upiRefunds),
+              cashExpenses: toMoneyStr(summary.cashExpenses),
+              cashSupplierPayments: toMoneyStr(summary.cashSupplierPayments),
+              expectedCash: toMoneyStr(summary.expectedCash),
+              countedCash: toMoneyStr(countedCash),
+              variance: toMoneyStr(variance),
+              expectedUpi: toMoneyStr(summary.expectedUpi),
+              notes,
+              closedByUserId: req.dbUser!.id,
+            })
+            .returning();
+          row = inserted;
+        }
 
         await logAudit(tx, {
           userId: req.dbUser!.id,
           userEmail: req.dbUser!.email,
-          action: 'DAILY_CASH_CLOSING',
+          action: existing ? 'UPDATE_DAILY_CASH_CLOSING' : 'DAILY_CASH_CLOSING',
           entityType: 'cash_closing',
           entityId: row.id,
+          oldValues: existing
+            ? {
+                closingDate: existing.closingDate,
+                cashRefunds: toNum(existing.cashRefunds),
+                upiRefunds: toNum(existing.upiRefunds),
+                expectedCash: toNum(existing.expectedCash),
+                countedCash: toNum(existing.countedCash),
+                variance: toNum(existing.variance),
+                expectedUpi: toNum(existing.expectedUpi),
+                notes: existing.notes,
+              }
+            : undefined,
           newValues: {
             closingDate,
             cashRefunds: summary.cashRefunds,
@@ -917,10 +960,10 @@ router.post(
           reason: notes,
         });
 
-        return row;
+        return { saved: row, wasUpdate: Boolean(existing) };
       });
 
-      res.status(201).json({ closing: saved });
+      res.status(wasUpdate ? 200 : 201).json({ closing: saved });
     } catch (error) {
       handleRouteError(res, 'Failed to save daily cash closing', error);
     }

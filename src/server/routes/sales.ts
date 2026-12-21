@@ -734,6 +734,13 @@ router.post('/', requireAuth, requirePermission('canBill'), async (req: AuthRequ
           .for('update')
           .limit(1);
         if (custRows.length === 0) throw new HttpError(404, 'Selected customer not found');
+        if (!custRows[0].isActive) {
+          throw new HttpError(
+            400,
+            'Selected customer is inactive and cannot be billed. Reactivate the customer first.',
+            'CUSTOMER_INACTIVE'
+          );
+        }
         lockedCustomer = custRows[0];
       }
 

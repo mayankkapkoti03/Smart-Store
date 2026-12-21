@@ -118,13 +118,22 @@ export function UdhaarLedgerPage({
   async function handleSaveEditTx(e: FormEvent) {
     e.preventDefault();
     if (!selectedId || !editTx) return;
+    const parsedAmount = Number(editAmount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount === 0) {
+      setError('Amount must be a valid non-zero number.');
+      return;
+    }
+    if (editTx.transactionType !== 'adjustment' && parsedAmount <= 0) {
+      setError('Amount must be greater than zero.');
+      return;
+    }
     setSaving(true);
     setError('');
     try {
       const res = await authFetch(`/api/customers/${selectedId}/transactions/${editTx.id}`, {
         method: 'PUT',
         body: JSON.stringify({
-          amount: Number(editAmount),
+          amount: parsedAmount,
           description: editDesc,
           editedReason: editReason,
         }),
@@ -441,6 +450,7 @@ export function UdhaarLedgerPage({
                           const isPayment =
                             tx.transactionType === 'payment_partial' ||
                             tx.transactionType === 'payment_full';
+                          const isCreditReduction = isPayment || tx.amount < 0;
                           return (
                             <tr key={tx.id} className="hover:bg-slate-50">
                               <td className="py-2.5 px-4 text-xs text-slate-500 whitespace-nowrap">
@@ -464,10 +474,14 @@ export function UdhaarLedgerPage({
                               </td>
                               <td
                                 className={`py-2.5 px-4 text-right font-mono-num font-semibold whitespace-nowrap ${
-                                  isPayment ? 'text-emerald-700' : 'text-amber-700'
+                                  isPayment
+                                    ? 'text-emerald-700'
+                                    : isCreditReduction
+                                      ? 'text-sky-700'
+                                      : 'text-amber-700'
                                 }`}
                               >
-                                {isPayment ? '-' : '+'}
+                                {isCreditReduction ? '-' : '+'}
                                 {formatINR(Math.abs(tx.amount))}
                               </td>
                               {canEditTransactions && (
@@ -519,11 +533,16 @@ export function UdhaarLedgerPage({
                   required
                   type="number"
                   step="0.01"
-                  min="0.01"
+                  min={editTx.transactionType === 'adjustment' ? undefined : '0.01'}
                   value={editAmount}
                   onChange={(e) => setEditAmount(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono-num"
                 />
+                {editTx.transactionType === 'adjustment' && (
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Negative values reduce Udhaar balance; positive values increase it.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">

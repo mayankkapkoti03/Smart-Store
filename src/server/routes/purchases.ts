@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { asc, desc, eq, inArray } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
@@ -19,6 +20,7 @@ import {
 } from '../../middleware/auth.ts';
 import {
   HttpError,
+  getPgErrorInfo,
   handleRouteError,
   logAudit,
   roundMoney,
@@ -32,6 +34,74 @@ import {
 const router = Router();
 
 const VALID_SUPPLIER_PAYMENT_METHODS = new Set(['cash', 'upi', 'bank_transfer', 'cheque']);
+const MAX_PURCHASE_NUMBER_ATTEMPTS = 5;
+
+function normalizeSupplierPaymentMethod(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === '') {
+    return 'cash';
+  }
+  if (typeof raw !== 'string') {
+    throw new HttpError(
+      400,
+      'Invalid payment method. Allowed: cash, upi, bank_transfer, cheque',
+      'INVALID_PAYMENT_METHOD'
+    );
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!VALID_SUPPLIER_PAYMENT_METHODS.has(normalized)) {
+    throw new HttpError(
+      400,
+      `Invalid payment method "${normalized}". Allowed: cash, upi, bank_transfer, cheque`,
+      'INVALID_PAYMENT_METHOD'
+    );
+  }
+  return normalized;
+}
+
+export function generatePurchaseNumber(dateCompact = todayIsoDate().replaceAll('-', '')): string {
+  const randomSuffix = crypto.randomInt(100000, 1000000);
+  return `PO-${dateCompact}-${randomSuffix}`;
+}
+
+export function isPurchaseNumberUniqueConflict(error: unknown): boolean {
+  const pgInfo = getPgErrorInfo(error);
+  if (pgInfo.code !== '23505') return false;
+  const hay = `${pgInfo.constraint ?? ''} ${pgInfo.detail ?? ''} ${pgInfo.message ?? ''}`.toLowerCase();
+  return hay.includes('purchase_number');
+}
+
+export async function runWithPurchaseNumberRetry<T>(
+  operation: (purchaseNumber: string, attempt: number) => Promise<T>,
+  options: {
+    maxAttempts?: number;
+    generateNumber?: () => string;
+  } = {}
+): Promise<T> {
+  const maxAttempts = options.maxAttempts ?? MAX_PURCHASE_NUMBER_ATTEMPTS;
+  const generateNumber = options.generateNumber ?? (() => generatePurchaseNumber());
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const candidate = generateNumber();
+    try {
+      return await operation(candidate, attempt);
+    } catch (error) {
+      if (!isPurchaseNumberUniqueConflict(error)) {
+        throw error;
+      }
+      if (attempt >= maxAttempts) {
+        throw new HttpError(
+          409,
+          'Could not generate a unique purchase order number. Please try again.',
+          'PURCHASE_NUMBER_CONFLICT'
+        );
+      }
+    }
+  }
+  throw new HttpError(
+    409,
+    'Could not generate a unique purchase order number. Please try again.',
+    'PURCHASE_NUMBER_CONFLICT'
+  );
+}
 
 async function syncPurchasePaymentSummary(
   tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
@@ -372,10 +442,7 @@ router.post(
 
       const status = b.status === 'draft' ? 'draft' : 'confirmed';
       const notes = typeof b.notes === 'string' ? b.notes.trim() : '';
-      const paymentMethod =
-        typeof b.paymentMethod === 'string' && VALID_SUPPLIER_PAYMENT_METHODS.has(b.paymentMethod)
-          ? b.paymentMethod
-          : 'cash';
+      const paymentMethod = normalizeSupplierPaymentMethod(b.paymentMethod);
       const paymentReference =
         typeof b.paymentReference === 'string' ? b.paymentReference.trim() : '';
       const paymentDate = b.paymentDate ? new Date(b.paymentDate) : new Date();
@@ -383,87 +450,99 @@ router.post(
         throw new HttpError(400, 'Invalid payment date');
       }
 
-      const created = await db.transaction(async (tx) => {
-        const supRows = await tx
-          .select()
-          .from(suppliers)
-          .where(eq(suppliers.id, supplierId))
-          .limit(1);
-        if (supRows.length === 0) throw new HttpError(404, 'Supplier not found');
-
-        let totalAmount = 0;
-        const prepared: Array<{
-          productId: number;
-          name: string;
-          quantity: number;
-          purchasePrice: number;
-          lineTotal: number;
-        }> = [];
-
-        for (const raw of itemsInput) {
-          const pid = Number(raw.productId);
-          const qty = toNum(raw.quantity, 0);
-          const price = toNum(raw.purchasePrice, 0);
-          if (!Number.isInteger(pid) || qty <= 0 || price < 0) {
-            throw new HttpError(400, 'Invalid product quantity or purchase price');
-          }
-          const pRows = await tx.select().from(products).where(eq(products.id, pid)).limit(1);
-          if (pRows.length === 0) throw new HttpError(404, `Product #${pid} not found`);
-
-          const lineTotal = roundMoney(qty * price);
-          totalAmount = roundMoney(totalAmount + lineTotal);
-          prepared.push({
-            productId: pid,
-            name: pRows[0].name,
-            quantity: qty,
-            purchasePrice: price,
-            lineTotal,
-          });
-        }
-
-        let amountPaid = 0;
-        let paymentStatus: 'paid' | 'partial' | 'unpaid' = 'unpaid';
-
-        if (status === 'confirmed') {
-          const rawPaid =
-            b.paymentStatus === 'paid'
-              ? totalAmount
-              : b.paymentStatus === 'unpaid'
-                ? 0
-                : toNum(b.amountPaid, totalAmount);
-
-          if (rawPaid > totalAmount + 0.01) {
+      const created = await runWithPurchaseNumberRetry(async (purchaseNumber) => {
+        return db.transaction(async (tx) => {
+          const supRows = await tx
+            .select()
+            .from(suppliers)
+            .where(eq(suppliers.id, supplierId))
+            .limit(1);
+          if (supRows.length === 0) throw new HttpError(404, 'Supplier not found');
+          if (!supRows[0].isActive) {
             throw new HttpError(
               400,
-              `Initial amount paid (₹${rawPaid.toFixed(2)}) cannot exceed total purchase amount (₹${totalAmount.toFixed(2)})`
+              'Selected supplier is inactive. Reactivate the supplier before creating a purchase.',
+              'SUPPLIER_INACTIVE'
             );
           }
 
-          amountPaid = roundMoney(Math.min(totalAmount, Math.max(0, rawPaid)));
-          paymentStatus =
-            amountPaid >= totalAmount - 0.01
-              ? 'paid'
-              : amountPaid > 0
-                ? 'partial'
-                : 'unpaid';
-        }
+          let totalAmount = 0;
+          const prepared: Array<{
+            productId: number;
+            name: string;
+            quantity: number;
+            purchasePrice: number;
+            lineTotal: number;
+          }> = [];
 
-        const dateCompact = todayIsoDate().replaceAll('-', '');
-        const purchaseNumber = `PO-${dateCompact}-${Math.floor(1000 + Math.random() * 9000)}`;
+          for (const raw of itemsInput) {
+            const pid = Number(raw.productId);
+            const qty = toNum(raw.quantity, 0);
+            const price = toNum(raw.purchasePrice, 0);
+            if (!Number.isInteger(pid) || qty <= 0 || price < 0) {
+              throw new HttpError(400, 'Invalid product quantity or purchase price');
+            }
+            const pRows = await tx.select().from(products).where(eq(products.id, pid)).limit(1);
+            if (pRows.length === 0) throw new HttpError(404, `Product #${pid} not found`);
+            if (!pRows[0].isActive) {
+              throw new HttpError(
+                400,
+                `Product "${pRows[0].name}" is inactive and cannot be purchased. Reactivate it first.`,
+                'PRODUCT_INACTIVE'
+              );
+            }
 
-        const [purchaseRow] = await tx
-          .insert(purchases)
-          .values({
-            purchaseNumber,
-            supplierId,
-            totalAmount: toMoneyStr(totalAmount),
-            amountPaid: toMoneyStr(amountPaid),
-            paymentStatus,
-            status,
-            notes,
-            createdByUserId: req.dbUser!.id,
-          })
-          .returning();
+            const lineTotal = roundMoney(qty * price);
+            totalAmount = roundMoney(totalAmount + lineTotal);
+            prepared.push({
+              productId: pid,
+              name: pRows[0].name,
+              quantity: qty,
+              purchasePrice: price,
+              lineTotal,
+            });
+          }
+
+          let amountPaid = 0;
+          let paymentStatus: 'paid' | 'partial' | 'unpaid' = 'unpaid';
+
+          if (status === 'confirmed') {
+            const rawPaid =
+              b.paymentStatus === 'paid'
+                ? totalAmount
+                : b.paymentStatus === 'unpaid'
+                  ? 0
+                  : toNum(b.amountPaid, totalAmount);
+
+            if (rawPaid > totalAmount + 0.01) {
+              throw new HttpError(
+                400,
+                `Initial amount paid (₹${rawPaid.toFixed(2)}) cannot exceed total purchase amount (₹${totalAmount.toFixed(2)})`
+              );
+            }
+
+            amountPaid = roundMoney(Math.min(totalAmount, Math.max(0, rawPaid)));
+            paymentStatus =
+              amountPaid >= totalAmount - 0.01
+                ? 'paid'
+                : amountPaid > 0
+                  ? 'partial'
+                  : 'unpaid';
+          }
+
+          const [purchaseRow] = await tx
+            .insert(purchases)
+            .values({
+              purchaseNumber,
+              supplierId,
+              totalAmount: toMoneyStr(totalAmount),
+              amountPaid: toMoneyStr(amountPaid),
+              paymentStatus,
+              status,
+              notes,
+              createdByUserId: req.dbUser!.id,
+            })
+            .returning();
 
         for (const item of prepared) {
           await tx.insert(purchaseItems).values({
@@ -516,7 +595,8 @@ router.post(
           },
         });
 
-        return purchaseRow;
+          return purchaseRow;
+        });
       });
 
       res.status(201).json({ purchase: created });
@@ -624,10 +704,7 @@ router.post(
       const amount = roundMoney(toNum(b.amount, 0));
       if (amount <= 0) throw new HttpError(400, 'Payment amount must be greater than zero');
 
-      const paymentMethod =
-        typeof b.paymentMethod === 'string' && VALID_SUPPLIER_PAYMENT_METHODS.has(b.paymentMethod)
-          ? b.paymentMethod
-          : 'cash';
+      const paymentMethod = normalizeSupplierPaymentMethod(b.paymentMethod);
       const reference = typeof b.reference === 'string' ? b.reference.trim() : '';
       const description = typeof b.description === 'string' ? b.description.trim() : '';
       const paymentDate = b.paymentDate ? new Date(b.paymentDate) : new Date();

@@ -47,6 +47,7 @@ import {
   sanitizeBackupErrorMessage,
   verifyBackupFileById,
 } from '../services/backupService.ts';
+import { verifyDatabaseSchema } from '../services/schemaHealthService.ts';
 
 const router = Router();
 
@@ -128,6 +129,16 @@ router.get('/health/db', requireAuth, async (req: AuthRequest, res) => {
     });
   } catch (error) {
     handleRouteError(res, 'Database health check failed', error);
+  }
+});
+
+// Admin-only read-only production schema verification using PostgreSQL catalog metadata
+router.get('/health/schema', requireAuth, requireAdmin, async (_req: AuthRequest, res) => {
+  try {
+    const report = await verifyDatabaseSchema();
+    res.json(report);
+  } catch (error) {
+    handleRouteError(res, 'Schema verification failed', error);
   }
 });
 

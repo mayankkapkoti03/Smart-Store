@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { MessageCircle, CheckCircle2, Calendar } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import { buildWhatsAppUrl, formatDateTime, formatINR, todayWeekdayIst } from '../utils/format.ts';
+import { parseApiError, readResponseJsonSafe } from '../utils/http.ts';
 
 interface DueCustomer {
   id: number;
@@ -38,8 +39,12 @@ export function RemindersPage({ userRole }: { userRole: string }) {
     setError('');
     try {
       const res = await authFetch('/api/reminders');
-      if (!res.ok) throw new Error('Failed to load payment reminders');
-      const json = await res.json();
+      if (!res.ok) throw new Error(await parseApiError(res, 'Failed to load payment reminders'));
+      const json = await readResponseJsonSafe<{
+        preferredReminderDay?: string;
+        dueCustomers?: DueCustomer[];
+        history?: ReminderHistoryItem[];
+      }>(res, 'Failed to load payment reminders');
       setPreferredDay(json.preferredReminderDay ?? 'Sunday');
       setDueCustomers(json.dueCustomers ?? []);
       setHistory(json.history ?? []);
@@ -55,25 +60,40 @@ export function RemindersPage({ userRole }: { userRole: string }) {
   }, []);
 
   async function handleChangeDay(day: string) {
+    const previousDay = preferredDay;
+    setError('');
     setPreferredDay(day);
     try {
-      await authFetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'PUT',
         body: JSON.stringify({ preferredReminderDay: day }),
       });
+      if (!res.ok) {
+        setPreferredDay(previousDay);
+        setError(await parseApiError(res, 'Failed to save reminder day'));
+        return;
+      }
+      const json = await readResponseJsonSafe<{
+        settings?: { preferredReminderDay?: string };
+      }>(res, 'Failed to save reminder day');
+      if (json.settings?.preferredReminderDay) {
+        setPreferredDay(json.settings.preferredReminderDay);
+      }
     } catch (err) {
+      setPreferredDay(previousDay);
       setError(err instanceof Error ? err.message : 'Failed to save reminder day');
     }
   }
 
   async function handleMarkSent(customer: DueCustomer) {
+    setError('');
     const msg = customMessages[customer.id] ?? customer.messageText;
     try {
       const res = await authFetch('/api/reminders/mark-sent', {
         method: 'POST',
         body: JSON.stringify({ customerId: customer.id, messageText: msg }),
       });
-      if (!res.ok) throw new Error('Failed to log reminder');
+      if (!res.ok) throw new Error(await parseApiError(res, 'Failed to log reminder'));
       await loadReminders();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to mark reminder as sent');

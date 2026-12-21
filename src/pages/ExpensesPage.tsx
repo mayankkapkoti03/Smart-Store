@@ -3,6 +3,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import type { Expense } from '../types/shop.ts';
 import { formatDate, formatINR, todayDateInput } from '../utils/format.ts';
+import { parseApiError, readResponseJsonSafe } from '../utils/http.ts';
 
 const EXPENSE_CATEGORIES = [
   'Electricity',
@@ -30,6 +31,8 @@ export function ExpensesPage({ userRole }: { userRole: string }) {
   const [expenseDate, setExpenseDate] = useState(todayDateInput());
   const [description, setDescription] = useState('');
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Expense | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   async function loadExpenses() {
     setLoading(true);
@@ -37,8 +40,12 @@ export function ExpensesPage({ userRole }: { userRole: string }) {
     try {
       const params = new URLSearchParams({ category: categoryFilter });
       const res = await authFetch(`/api/expenses?${params.toString()}`);
-      if (!res.ok) throw new Error('Failed to load expenses');
-      const json = await res.json();
+      if (!res.ok) throw new Error(await parseApiError(res, 'Failed to load expenses'));
+      const json = await readResponseJsonSafe<{
+        expenses?: Expense[];
+        byCategory?: Array<{ category: string; amount: number }>;
+        totalAmount?: number;
+      }>(res, 'Failed to load expenses');
       setExpenses(json.expenses ?? []);
       setByCategory(json.byCategory ?? []);
       setTotalAmount(json.totalAmount ?? 0);
@@ -68,8 +75,8 @@ export function ExpensesPage({ userRole }: { userRole: string }) {
           description,
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Failed to record expense');
+      if (!res.ok) throw new Error(await parseApiError(res, 'Failed to record expense'));
+      await readResponseJsonSafe(res, 'Failed to record expense');
       setAmount('');
       setDescription('');
       await loadExpenses();
@@ -80,13 +87,19 @@ export function ExpensesPage({ userRole }: { userRole: string }) {
     }
   }
 
-  async function handleDelete(id: number) {
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setError('');
     try {
-      const res = await authFetch(`/api/expenses/${id}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error('Failed to delete expense');
+      const res = await authFetch(`/api/expenses/${deleteTarget.id}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(await parseApiError(res, 'Failed to delete expense'));
+      setDeleteTarget(null);
       await loadExpenses();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete expense');
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -256,7 +269,7 @@ export function ExpensesPage({ userRole }: { userRole: string }) {
                         <td className="py-2.5 px-4 text-right">
                           <button
                             type="button"
-                            onClick={() => void handleDelete(e.id)}
+                            onClick={() => setDeleteTarget(e)}
                             className="p-1 text-slate-400 hover:text-rose-700 cursor-pointer"
                             title="Delete Expense"
                           >
@@ -272,6 +285,67 @@ export function ExpensesPage({ userRole }: { userRole: string }) {
           )}
         </div>
       </div>
+
+      {/* Delete Expense Confirmation Modal */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-expense-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 shadow-lg space-y-4">
+            <div className="space-y-1">
+              <h2 id="delete-expense-title" className="text-lg font-semibold text-slate-900">
+                Delete Expense?
+              </h2>
+              <p className="text-sm text-slate-600">
+                Are you sure you want to permanently delete this expense entry?
+              </p>
+            </div>
+            <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Category</span>
+                <span className="font-medium text-slate-900">{deleteTarget.category}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Amount</span>
+                <span className="font-mono-num font-semibold text-rose-700">
+                  {formatINR(deleteTarget.amount)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Date</span>
+                <span className="text-slate-900">{formatDate(deleteTarget.expenseDate)}</span>
+              </div>
+              {deleteTarget.description && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Description</span>
+                  <span className="text-slate-700 text-right">{deleteTarget.description}</span>
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-sm font-medium border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDelete()}
+                className="px-4 py-2 text-sm font-medium bg-rose-700 hover:bg-rose-800 text-white rounded-lg disabled:opacity-50 cursor-pointer"
+              >
+                {deleting ? 'Deleting...' : 'Delete Expense'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

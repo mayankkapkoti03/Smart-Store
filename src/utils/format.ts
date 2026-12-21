@@ -76,15 +76,37 @@ export function buildWhatsAppUrl(phone: string, message: string): string {
   return normalized ? `https://wa.me/${normalized}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
 }
 
-export function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number | null | undefined>>) {
-  const escape = (val: string | number | null | undefined) => {
-    const str = val === null || val === undefined ? '' : String(val);
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-      return `"${str.replaceAll('"', '""')}"`;
-    }
-    return str;
-  };
-  const csvLines = [headers.map(escape).join(','), ...rows.map((r) => r.map(escape).join(','))];
+const CSV_FORMULA_PREFIX_RE = /^[\s\u0000-\u001F\u007F]*[=+\-@]/;
+const CSV_CONTROL_PREFIX_RE = /^[\t\r]/;
+const PLAIN_NEGATIVE_NUMBER_RE = /^-\d+(?:\.\d+)?$/;
+
+export function escapeCsvCell(val: string | number | null | undefined): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? String(val) : '';
+  }
+  const str = String(val);
+  const isNegativeNumericLiteral = PLAIN_NEGATIVE_NUMBER_RE.test(str);
+  const safe =
+    !isNegativeNumericLiteral && (CSV_FORMULA_PREFIX_RE.test(str) || CSV_CONTROL_PREFIX_RE.test(str))
+      ? `'${str}`
+      : str;
+
+  if (safe.includes(',') || safe.includes('"') || safe.includes('\n') || safe.includes('\r')) {
+    return `"${safe.replaceAll('"', '""')}"`;
+  }
+  return safe;
+}
+
+export function downloadCsv(
+  filename: string,
+  headers: string[],
+  rows: Array<Array<string | number | null | undefined>>
+) {
+  const csvLines = [
+    headers.map(escapeCsvCell).join(','),
+    ...rows.map((r) => r.map(escapeCsvCell).join(',')),
+  ];
   const blob = new Blob(['\uFEFF' + csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');

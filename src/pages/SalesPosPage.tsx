@@ -12,6 +12,7 @@ import {
 import { authFetch } from '../lib/firebase.ts';
 import type { Customer, Product, Sale, ShopSettings, ShopUser } from '../types/shop.ts';
 import { formatDateTime, formatINR, formatQty, todayDateInput } from '../utils/format.ts';
+import { parseApiError, readResponseJsonSafe } from '../utils/http.ts';
 import { BarcodeScannerModal } from '../components/BarcodeScannerModal.tsx';
 
 function generateCheckoutUuid(): string {
@@ -90,17 +91,56 @@ export function SalesPosPage({
         canViewCustomers ? authFetch('/api/customers') : Promise.resolve(null),
         canViewSales ? authFetch('/api/sales') : Promise.resolve(null),
       ]);
-      if (pRes.ok) {
-        const pj = await pRes.json();
-        setProducts(pj.products ?? []);
+      const loadErrors: string[] = [];
+
+      if (!pRes.ok) {
+        loadErrors.push(await parseApiError(pRes, 'Failed to load products'));
+      } else {
+        try {
+          const pj = await readResponseJsonSafe<{ products?: Product[] }>(
+            pRes,
+            'Failed to load products'
+          );
+          setProducts(pj.products ?? []);
+        } catch (err) {
+          loadErrors.push(err instanceof Error ? err.message : 'Failed to load products');
+        }
       }
-      if (cRes && cRes.ok) {
-        const cj = await cRes.json();
-        setCustomers(cj.customers ?? []);
+
+      if (cRes) {
+        if (!cRes.ok) {
+          loadErrors.push(await parseApiError(cRes, 'Failed to load customers'));
+        } else {
+          try {
+            const cj = await readResponseJsonSafe<{ customers?: Customer[] }>(
+              cRes,
+              'Failed to load customers'
+            );
+            setCustomers(cj.customers ?? []);
+          } catch (err) {
+            loadErrors.push(err instanceof Error ? err.message : 'Failed to load customers');
+          }
+        }
       }
-      if (sRes && sRes.ok) {
-        const sj = await sRes.json();
-        setSales(sj.sales ?? []);
+
+      if (sRes) {
+        if (!sRes.ok) {
+          loadErrors.push(await parseApiError(sRes, 'Failed to load recent sales'));
+        } else {
+          try {
+            const sj = await readResponseJsonSafe<{ sales?: Sale[] }>(
+              sRes,
+              'Failed to load recent sales'
+            );
+            setSales(sj.sales ?? []);
+          } catch (err) {
+            loadErrors.push(err instanceof Error ? err.message : 'Failed to load recent sales');
+          }
+        }
+      }
+
+      if (loadErrors.length > 0) {
+        setError(loadErrors.join(' · '));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load POS data');

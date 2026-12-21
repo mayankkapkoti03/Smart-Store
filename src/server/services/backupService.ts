@@ -99,6 +99,12 @@ export interface BackupMutationHooks {
   beforeWriteOrDelete?: () => Promise<void> | void;
 }
 
+export interface RestoreDatabaseHooks {
+  afterLockAcquired?: () => Promise<void> | void;
+  beforeRestoreTruncate?: () => Promise<void> | void;
+  beforeRestoreCommit?: () => Promise<void> | void;
+}
+
 interface BackupLockContext {
   client: PoolClient;
   lockDb: DbExecutor;
@@ -847,6 +853,10 @@ async function executeSafeBackupDeletionLocked(
   };
 }
 
+export function isBackupPruningDisabled(): boolean {
+  return (process.env['DISABLE_BACKUP_PRUNING'] ?? '').trim().toLowerCase() === 'true';
+}
+
 async function executePruneExpiredBackupsLocked(
   ctx: BackupLockContext,
   retentionDays: number,
@@ -856,6 +866,18 @@ async function executePruneExpiredBackupsLocked(
     hooks?: BackupDeletionHooks;
   }
 ): Promise<PruneBackupsResult> {
+  if (isBackupPruningDisabled()) {
+    return {
+      localPruned: 0,
+      cloudPruned: 0,
+      totalPruned: 0,
+      prunedBackupIds: [],
+      failedCount: 0,
+      partialBackupIds: [],
+      errors: [],
+    };
+  }
+
   const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
 
   let cloudObjects: SupabaseBackupObjectInfo[] = [];
@@ -1084,6 +1106,7 @@ async function performBackupWriteAndLog(
     fileName: string;
     filePath: string;
     retentionDays: number;
+    protectedFileNames?: string[];
     hooks?: BackupMutationHooks;
   }
 ) {
@@ -1203,10 +1226,13 @@ async function performBackupWriteAndLog(
   });
 
   // Retention pruning runs under the already-held PG backup mutation lock 904217
+  const protectedFiles = params.protectedFileNames
+    ? [params.fileName, ...params.protectedFileNames]
+    : [params.fileName];
   const pruneResult = await executePruneExpiredBackupsLocked(
     ctx,
     params.retentionDays,
-    [params.fileName]
+    protectedFiles
   );
   if (pruneResult.totalPruned > 0) {
     await ctx.withTx((txDb) =>
@@ -1299,13 +1325,16 @@ async function recordCloudFailureRetainingLocal(
   return logged;
 }
 
-export async function createDatabaseBackup(params: {
-  backupType: 'manual' | 'scheduled' | 'safety';
-  triggeredByUserId?: number | null;
-  triggeredByEmail?: string;
-  targetPool?: Pool;
-  hooks?: BackupMutationHooks;
-}) {
+async function createDatabaseBackupWithLock(
+  ctx: BackupLockContext,
+  params: {
+    backupType: 'manual' | 'scheduled' | 'safety';
+    triggeredByUserId?: number | null;
+    triggeredByEmail?: string;
+    protectedFileNames?: string[];
+    hooks?: BackupMutationHooks;
+  }
+) {
   const retentionDays = getRetentionDays();
   const backupDir = getBackupDir();
   await fs.mkdir(backupDir, { recursive: true }).catch(() => undefined);
@@ -1316,56 +1345,67 @@ export async function createDatabaseBackup(params: {
   const fileName = `coco-backup-${stamp}-${suffix}.json`;
   const filePath = resolveSafeBackupPath(fileName);
 
+  try {
+    return await performBackupWriteAndLog(ctx, {
+      backupType: params.backupType,
+      triggeredByUserId: params.triggeredByUserId,
+      triggeredByEmail: params.triggeredByEmail,
+      fileName,
+      filePath,
+      retentionDays,
+      protectedFileNames: params.protectedFileNames,
+      hooks: params.hooks,
+    });
+  } catch (error) {
+    if (error instanceof CloudBackupUploadError) {
+      // NEVER delete the local backup file when cloud upload fails
+      const logged = await recordCloudFailureRetainingLocal(ctx.lockDb, {
+        backupType: params.backupType,
+        triggeredByUserId: params.triggeredByUserId,
+        triggeredByEmail: params.triggeredByEmail,
+        retentionDays,
+        err: error,
+      });
+      throw new HttpError(
+        502,
+        logged?.errorMessage ||
+          sanitizeBackupErrorMessage(
+            `Supabase cloud upload failed (local backup retained): ${error.message}`
+          ),
+        'CLOUD_BACKUP_FAILED'
+      );
+    }
+
+    await fs.unlink(filePath).catch(() => undefined);
+    const message = sanitizeBackupErrorMessage(error);
+    await ctx.lockDb
+      .insert(backupLogs)
+      .values({
+        backupType: params.backupType,
+        status: 'failed',
+        fileName,
+        retentionDays,
+        errorMessage: message,
+        deletionState: '',
+        triggeredByUserId: params.triggeredByUserId ?? null,
+      })
+      .catch((logErr) => console.error('Failed to write backup failure log:', logErr));
+    throw error;
+  }
+}
+
+export async function createDatabaseBackup(params: {
+  backupType: 'manual' | 'scheduled' | 'safety';
+  triggeredByUserId?: number | null;
+  triggeredByEmail?: string;
+  targetPool?: Pool;
+  hooks?: BackupMutationHooks;
+}) {
   return withCrossInstanceBackupLock(async (ctx) => {
     if (params.hooks?.afterLockAcquired) {
       await params.hooks.afterLockAcquired();
     }
-    try {
-      return await performBackupWriteAndLog(ctx, {
-        backupType: params.backupType,
-        triggeredByUserId: params.triggeredByUserId,
-        triggeredByEmail: params.triggeredByEmail,
-        fileName,
-        filePath,
-        retentionDays,
-        hooks: params.hooks,
-      });
-    } catch (error) {
-      if (error instanceof CloudBackupUploadError) {
-        // NEVER delete the local backup file when cloud upload fails
-        const logged = await recordCloudFailureRetainingLocal(ctx.lockDb, {
-          backupType: params.backupType,
-          triggeredByUserId: params.triggeredByUserId,
-          triggeredByEmail: params.triggeredByEmail,
-          retentionDays,
-          err: error,
-        });
-        throw new HttpError(
-          502,
-          logged?.errorMessage ||
-            sanitizeBackupErrorMessage(
-              `Supabase cloud upload failed (local backup retained): ${error.message}`
-            ),
-          'CLOUD_BACKUP_FAILED'
-        );
-      }
-
-      await fs.unlink(filePath).catch(() => undefined);
-      const message = sanitizeBackupErrorMessage(error);
-      await ctx.lockDb
-        .insert(backupLogs)
-        .values({
-          backupType: params.backupType,
-          status: 'failed',
-          fileName,
-          retentionDays,
-          errorMessage: message,
-          deletionState: '',
-          triggeredByUserId: params.triggeredByUserId ?? null,
-        })
-        .catch((logErr) => console.error('Failed to write backup failure log:', logErr));
-      throw error;
-    }
+    return createDatabaseBackupWithLock(ctx, params);
   }, params.targetPool ?? pool);
 }
 
@@ -2079,7 +2119,9 @@ const TABLE_RESTORE_SPECS: Array<{
 async function executeTransactionalSchemaRestore(
   payload: BackupPayload,
   targetSchema: string,
-  targetPool: Pool = pool
+  targetPool: Pool = pool,
+  existingClient?: PoolClient,
+  hooks?: { beforeRestoreCommit?: () => Promise<void> | void }
 ): Promise<Record<string, number>> {
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(targetSchema)) {
     throw new HttpError(400, 'Invalid PostgreSQL target schema identifier');
@@ -2090,7 +2132,8 @@ async function executeTransactionalSchemaRestore(
     throw new HttpError(400, `Backup integrity check failed: ${integrity.errors.join('; ')}`);
   }
 
-  const client = await targetPool.connect();
+  const ownsClient = !existingClient;
+  const client = existingClient ?? (await targetPool.connect());
   const restoredCounts: Record<string, number> = {};
 
   try {
@@ -2171,13 +2214,19 @@ async function executeTransactionalSchemaRestore(
       );
     }
 
+    if (hooks?.beforeRestoreCommit) {
+      await hooks.beforeRestoreCommit();
+    }
+
     await client.query('COMMIT');
     return restoredCounts;
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => undefined);
     throw err;
   } finally {
-    client.release();
+    if (ownsClient) {
+      client.release();
+    }
   }
 }
 
@@ -2197,6 +2246,10 @@ export async function restoreDatabaseFromBackupById(params: {
   confirmFileName: string;
   triggeredByUserId: number;
   triggeredByEmail: string;
+  targetPool?: Pool;
+  targetSchema?: string;
+  hooks?: RestoreDatabaseHooks;
+  safetyBackupHooks?: BackupMutationHooks;
 }) {
   const rows = await db
     .select()
@@ -2217,7 +2270,7 @@ export async function restoreDatabaseFromBackupById(params: {
     );
   }
 
-  // 1. Download/read and validate candidate backup BEFORE creating safety backup or modifying DB
+  // 1. Download/read and validate candidate backup BEFORE acquiring the mutation lock or modifying DB
   const verified = await verifyBackupFileById(params.backupId);
   if (!verified.checksumValid || !verified.integrityValid) {
     throw new HttpError(
@@ -2236,45 +2289,94 @@ export async function restoreDatabaseFromBackupById(params: {
     );
   }
 
-  // 2. Create mandatory pre-restore safety backup of current database FIRST
-  const safety = await createDatabaseBackup({
-    backupType: 'safety',
-    triggeredByUserId: params.triggeredByUserId,
-    triggeredByEmail: params.triggeredByEmail,
-  });
+  const activePool = params.targetPool ?? pool;
+  const activeSchema = params.targetSchema ?? ((process.env['PG_SEARCH_SCHEMA'] ?? '').trim() || 'public');
 
-  // 3. Restore inside active PostgreSQL schema transaction (rolls back completely on any failure)
-  const activeSchema = (process.env['PG_SEARCH_SCHEMA'] ?? '').trim() || 'public';
-  const restoredCounts = await executeTransactionalSchemaRestore(
-    verified.payload,
-    activeSchema,
-    pool
-  );
+  // 2. Hold BACKUP_MUTATION_LOCK_KEY continuously across target re-verification,
+  //    mandatory safety backup creation, TRUNCATE + restore transaction, and audit log.
+  return withCrossInstanceBackupLock(async (ctx) => {
+    if (params.hooks?.afterLockAcquired) {
+      await params.hooks.afterLockAcquired();
+    }
 
-  // 4. Record restore audit log after the transaction commits
-  await logAudit(db, {
-    userId: params.triggeredByUserId,
-    userEmail: params.triggeredByEmail,
-    action: 'RESTORE_DATABASE_BACKUP',
-    entityType: 'backup',
-    entityId: params.backupId,
-    newValues: {
-      restoredFileName: targetLog.fileName,
+    const lockedRows = await ctx.lockDb
+      .select()
+      .from(backupLogs)
+      .where(eq(backupLogs.id, params.backupId))
+      .limit(1);
+    if (lockedRows.length === 0) {
+      throw new HttpError(404, 'Backup entry no longer exists');
+    }
+    const lockedLog = lockedRows[0];
+    if (
+      lockedLog.status === 'deleting' ||
+      lockedLog.status === 'delete_partial' ||
+      lockedLog.status === 'deleted'
+    ) {
+      throw new HttpError(
+        409,
+        'Backup entry is deleting or deleted and cannot be restored.',
+        'BACKUP_UNAVAILABLE'
+      );
+    }
+    if (
+      lockedLog.fileName !== targetLog.fileName ||
+      (lockedLog.checksumSha256 ?? '') !== (targetLog.checksumSha256 ?? '')
+    ) {
+      throw new HttpError(
+        409,
+        'Backup entry changed while preparing restore. Please retry verification.',
+        'BACKUP_CHANGED'
+      );
+    }
+
+    // 2a. Create mandatory pre-restore safety backup under the already-held lock (no nested lock!)
+    const safety = await createDatabaseBackupWithLock(ctx, {
+      backupType: 'safety',
+      triggeredByUserId: params.triggeredByUserId,
+      triggeredByEmail: params.triggeredByEmail,
+      protectedFileNames: [lockedLog.fileName],
+      hooks: params.safetyBackupHooks,
+    });
+
+    if (params.hooks?.beforeRestoreTruncate) {
+      await params.hooks.beforeRestoreTruncate();
+    }
+
+    // 2b. Restore inside active PostgreSQL schema transaction on the SAME locked client
+    const restoredCounts = await executeTransactionalSchemaRestore(
+      verified.payload,
+      activeSchema,
+      activePool,
+      ctx.client,
+      { beforeRestoreCommit: params.hooks?.beforeRestoreCommit }
+    );
+
+    // 2c. Record restore audit log after the transaction commits, still under the mutation lock
+    await logAudit(ctx.lockDb, {
+      userId: params.triggeredByUserId,
+      userEmail: params.triggeredByEmail,
+      action: 'RESTORE_DATABASE_BACKUP',
+      entityType: 'backup',
+      entityId: params.backupId,
+      newValues: {
+        restoredFileName: lockedLog.fileName,
+        source: verified.source,
+        safetyBackupId: safety.backupLog.id,
+        safetyFileName: safety.backupLog.fileName,
+        restoredCounts,
+      },
+      reason: `Admin confirmed restore from ${lockedLog.fileName}`,
+    });
+
+    return {
+      restoredBackupId: params.backupId,
+      restoredFileName: lockedLog.fileName,
       source: verified.source,
-      safetyBackupId: safety.backupLog.id,
-      safetyFileName: safety.backupLog.fileName,
+      safetyBackup: safety.backupLog,
       restoredCounts,
-    },
-    reason: `Admin confirmed restore from ${targetLog.fileName}`,
-  });
-
-  return {
-    restoredBackupId: params.backupId,
-    restoredFileName: targetLog.fileName,
-    source: verified.source,
-    safetyBackup: safety.backupLog,
-    restoredCounts,
-  };
+    };
+  }, activePool);
 }
 
 export async function deleteBackupById(params: {
@@ -2633,6 +2735,9 @@ export function startScheduledBackupLoop(options?: {
   allowInTest?: boolean;
   intervalMs?: number;
 }): ReturnType<typeof setInterval> | null {
+  if ((process.env['DISABLE_SCHEDULED_BACKUPS'] ?? '').trim().toLowerCase() === 'true') {
+    return null;
+  }
   if (process.env['NODE_ENV'] === 'test' && !options?.allowInTest) return null;
   if (scheduledBackupTimer) return scheduledBackupTimer;
 
